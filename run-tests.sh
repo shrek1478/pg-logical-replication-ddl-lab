@@ -4,13 +4,21 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$PROJECT_DIR"
 
-PUB="docker exec pg-publisher psql -U postgres -d postgres"
-SUB="docker exec pg-subscriber psql -U postgres -d postgres"
-
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
+
+# 預設使用原生 logical replication 的測試
+TEST_DIR="tests"
+TEST_LABEL="原生 Logical Replication"
+
+# 如果第一個參數是 --pglogical，切換到 pglogical 測試
+if [ "${1:-}" = "--pglogical" ]; then
+    TEST_DIR="tests-pglogical"
+    TEST_LABEL="pglogical (replicate_ddl_command)"
+    shift
+fi
 
 wait_for_replication() {
     echo "  等待 replication 同步 (5 秒)..."
@@ -27,11 +35,16 @@ sub_exec() {
 
 check_subscriber_status() {
     echo ""
-    echo "  === Subscriber 端 subscription 狀態 ==="
-    sub_exec -c "SELECT subname, subenabled, subslotname FROM pg_subscription;" || true
-    echo ""
-    echo "  === Subscriber 端 replication 狀態 ==="
-    sub_exec -c "SELECT subname, pid, received_lsn, latest_end_lsn, last_msg_send_time FROM pg_stat_subscription;" || true
+    if [ "$TEST_DIR" = "tests-pglogical" ]; then
+        echo "  === Subscriber 端 pglogical subscription 狀態 ==="
+        sub_exec -c "SELECT subscription_name, status, slot_name FROM pglogical.show_subscription_status();" || true
+    else
+        echo "  === Subscriber 端 subscription 狀態 ==="
+        sub_exec -c "SELECT subname, subenabled, subslotname FROM pg_subscription;" || true
+        echo ""
+        echo "  === Subscriber 端 replication 狀態 ==="
+        sub_exec -c "SELECT subname, pid, received_lsn, latest_end_lsn, last_msg_send_time FROM pg_stat_subscription;" || true
+    fi
 }
 
 check_subscriber_data() {
@@ -63,7 +76,7 @@ check_subscriber_logs() {
 reset_environment() {
     echo -e "${YELLOW}重建環境...${NC}"
     docker compose down -v 2>/dev/null || true
-    docker compose up -d
+    docker compose up -d --build 2>&1
     echo "等待資料庫啟動..."
 
     # 等待 publisher 就緒
@@ -71,9 +84,19 @@ reset_environment() {
     # 等待 subscriber 就緒
     until docker exec pg-subscriber pg_isready -U postgres &>/dev/null; do sleep 1; done
 
+    # pglogical 模式: server 啟動後才能建立 subscription
+    if [ "$TEST_DIR" = "tests-pglogical" ]; then
+        echo "建立 pglogical subscription..."
+        sleep 3
+        sub_exec -c "SELECT pglogical.create_subscription(
+            subscription_name := 'my_sub',
+            provider_dsn := 'host=publisher port=5432 dbname=postgres user=postgres password=postgres'
+        );" || echo -e "${RED}建立 subscription 失敗${NC}"
+    fi
+
     # 等待初始同步完成
     echo "等待初始資料同步..."
-    sleep 5
+    sleep 8
 
     echo -e "${GREEN}環境就緒${NC}"
     echo ""
@@ -97,8 +120,7 @@ run_test() {
 
     echo ""
     echo -e "  ${YELLOW}執行 DDL...${NC}"
-    # 將測試 SQL 複製到 publisher 容器內再執行
-    docker cp "tests/${test_file}" pg-publisher:/tmp/test.sql
+    docker cp "${TEST_DIR}/${test_file}" pg-publisher:/tmp/test.sql
     pub_exec -f /tmp/test.sql || echo -e "  ${RED}[DDL 執行有錯誤]${NC}"
 
     wait_for_replication
@@ -117,6 +139,7 @@ run_test() {
 
 echo "=========================================="
 echo " PostgreSQL Logical Replication DDL 實驗"
+echo " 模式: ${TEST_LABEL}"
 echo "=========================================="
 echo ""
 

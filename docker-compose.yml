@@ -1,6 +1,6 @@
 services:
   publisher:
-    image: postgres:18
+    build: .
     container_name: pg-publisher
     environment:
       POSTGRES_PASSWORD: postgres
@@ -9,9 +9,13 @@ services:
       - -c
       - wal_level=logical
       - -c
+      - shared_preload_libraries=pglogical
+      - -c
       - max_replication_slots=10
       - -c
       - max_wal_senders=10
+      - -c
+      - max_worker_processes=10
     ports:
       - "5433:5432"
     volumes:
@@ -24,10 +28,22 @@ services:
       retries: 10
 
   subscriber:
-    image: postgres:18
+    build: .
     container_name: pg-subscriber
     environment:
       POSTGRES_PASSWORD: postgres
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - shared_preload_libraries=pglogical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_worker_processes=10
     ports:
       - "5434:5432"
     volumes:
