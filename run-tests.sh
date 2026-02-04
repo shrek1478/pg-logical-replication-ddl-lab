@@ -14,6 +14,7 @@ TEST_DIR="tests"
 TEST_LABEL="原生 Logical Replication"
 COMPOSE_FILE="docker-compose.yml"
 MULTI_SUB=false
+PHYSICAL_MODE=false
 
 # 模式切換
 if [ "${1:-}" = "--pglogical" ]; then
@@ -31,6 +32,19 @@ elif [ "${1:-}" = "--pgl-ddl-deploy-multi" ]; then
     COMPOSE_FILE="docker-compose.pgl-ddl-deploy-multi.yml"
     MULTI_SUB=true
     shift
+elif [ "${1:-}" = "--physical" ]; then
+    TEST_DIR="tests-physical"
+    TEST_LABEL="Physical Replication (Streaming, PG 18)"
+    COMPOSE_FILE="docker-compose.physical-replication.yml"
+    PHYSICAL_MODE=true
+    shift
+fi
+
+# 設定 publisher/primary 容器名稱
+if [ "$PHYSICAL_MODE" = true ]; then
+    PUB_CONTAINER="pg-primary"
+else
+    PUB_CONTAINER="pg-publisher"
 fi
 
 wait_for_replication() {
@@ -39,11 +53,17 @@ wait_for_replication() {
 }
 
 pub_exec() {
-    docker exec pg-publisher psql -U postgres -d postgres "$@" 2>&1
+    if [ "$PHYSICAL_MODE" = true ]; then
+        docker exec pg-primary psql -U postgres -d postgres "$@" 2>&1
+    else
+        docker exec pg-publisher psql -U postgres -d postgres "$@" 2>&1
+    fi
 }
 
 sub_exec() {
-    if [ "$MULTI_SUB" = true ]; then
+    if [ "$PHYSICAL_MODE" = true ]; then
+        docker exec pg-standby psql -U postgres -d postgres "$@" 2>&1
+    elif [ "$MULTI_SUB" = true ]; then
         docker exec pg-subscriber-1 psql -U postgres -d postgres "$@" 2>&1
     else
         docker exec pg-subscriber psql -U postgres -d postgres "$@" 2>&1
@@ -60,7 +80,13 @@ sub2_exec() {
 
 check_subscriber_status() {
     echo ""
-    if [ "$MULTI_SUB" = true ]; then
+    if [ "$PHYSICAL_MODE" = true ]; then
+        echo "  === Primary 端 replication 狀態 ==="
+        pub_exec -c "SELECT application_name, client_addr, state, sync_state, sent_lsn, replay_lsn FROM pg_stat_replication;" || true
+        echo ""
+        echo "  === Standby 端 recovery 狀態 ==="
+        sub_exec -c "SELECT pg_is_in_recovery(), pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn();" || true
+    elif [ "$MULTI_SUB" = true ]; then
         echo "  === Subscriber-1 pglogical subscription 狀態 ==="
         sub1_exec -c "SELECT subscription_name, status, slot_name FROM pglogical.show_subscription_status();" || true
         echo ""
@@ -124,7 +150,10 @@ check_subscriber_schema() {
 
 check_subscriber_logs() {
     echo ""
-    if [ "$MULTI_SUB" = true ]; then
+    if [ "$PHYSICAL_MODE" = true ]; then
+        echo "  === Standby container 最近 log ==="
+        docker logs pg-standby --tail 20 2>&1 | grep -i -E "error|conflict|mismatch|cannot|fail" || echo "  [OK] 無錯誤日誌"
+    elif [ "$MULTI_SUB" = true ]; then
         echo "  === Subscriber-1 container 最近 log ==="
         docker logs pg-subscriber-1 --tail 20 2>&1 | grep -i -E "error|conflict|mismatch|cannot|fail" || echo "  [OK] 無錯誤日誌"
         echo ""
@@ -178,6 +207,18 @@ reset_environment() {
     docker compose -f "$COMPOSE_FILE" up -d --build 2>&1
     echo "等待資料庫啟動..."
 
+    if [ "$PHYSICAL_MODE" = true ]; then
+        # 等待 primary 就緒
+        until docker exec pg-primary pg_isready -U postgres &>/dev/null; do sleep 1; done
+        # 等待 standby 就緒
+        until docker exec pg-standby pg_isready -U postgres &>/dev/null; do sleep 1; done
+        # 等待 streaming replication 建立
+        echo "等待 streaming replication 建立..."
+        sleep 5
+        echo "  === Streaming Replication 狀態 ==="
+        pub_exec -c "SELECT application_name, state, sync_state FROM pg_stat_replication;" || true
+    else
+
     # 等待 publisher 就緒
     until docker exec pg-publisher pg_isready -U postgres &>/dev/null; do sleep 1; done
 
@@ -227,6 +268,8 @@ reset_environment() {
         sleep 8
     fi
 
+    fi # end of physical mode else branch
+
     echo -e "${GREEN}環境就緒${NC}"
     echo ""
 }
@@ -254,7 +297,7 @@ run_test() {
 
     echo ""
     echo -e "  ${YELLOW}執行 DDL...${NC}"
-    docker cp "${TEST_DIR}/${test_file}" pg-publisher:/tmp/test.sql
+    docker cp "${TEST_DIR}/${test_file}" "${PUB_CONTAINER}":/tmp/test.sql
     pub_exec -f /tmp/test.sql || echo -e "  ${RED}[DDL 執行有錯誤]${NC}"
 
     wait_for_replication
@@ -293,7 +336,7 @@ run_sequence_test() {
 
     echo ""
     echo -e "  ${YELLOW}執行 SQL...${NC}"
-    docker cp "${TEST_DIR}/${test_file}" pg-publisher:/tmp/test.sql
+    docker cp "${TEST_DIR}/${test_file}" "${PUB_CONTAINER}":/tmp/test.sql
     pub_exec -f /tmp/test.sql || echo -e "  ${RED}[SQL 執行有錯誤]${NC}"
 
     wait_for_replication
@@ -307,8 +350,19 @@ run_sequence_test() {
     # 如果是 nextval 衝突測試，嘗試在 subscriber 端 INSERT
     if [ "$check_nextval" = true ]; then
         echo ""
-        echo -e "  ${YELLOW}在 Subscriber 端嘗試 INSERT (使用 DEFAULT id)...${NC}"
-        if [ "$MULTI_SUB" = true ]; then
+        if [ "$PHYSICAL_MODE" = true ]; then
+            echo -e "  ${YELLOW}Promote Standby 為獨立 Primary...${NC}"
+            docker exec pg-standby pg_ctl promote -D /var/lib/postgresql/data
+            sleep 3
+            echo ""
+            echo "  === Promote 後 Standby recovery 狀態 ==="
+            sub_exec -c "SELECT pg_is_in_recovery();" || true
+            echo ""
+            echo -e "  ${YELLOW}在 promoted Standby 端嘗試 INSERT (使用 DEFAULT id)...${NC}"
+            sub_exec -c "INSERT INTO products (name, price) VALUES ('SUB_INSERT_TEST', 99.99);" 2>&1 && \
+                echo -e "  ${GREEN}[OK] Standby INSERT 成功 (無衝突)${NC}" || \
+                echo -e "  ${RED}[CONFLICT] Standby INSERT 失敗${NC}"
+        elif [ "$MULTI_SUB" = true ]; then
             # multi-sub 模式下需先暫時關閉 read-only
             sub1_exec -c "SET default_transaction_read_only = off; INSERT INTO products (name, price) VALUES ('SUB_INSERT_TEST', 99.99);" 2>&1 && \
                 echo -e "  ${GREEN}[OK] Subscriber-1 INSERT 成功 (無衝突)${NC}" || \
@@ -353,7 +407,7 @@ run_sequence_ddl_test() {
 
     echo ""
     echo -e "  ${YELLOW}執行 DDL...${NC}"
-    docker cp "${TEST_DIR}/${test_file}" pg-publisher:/tmp/test.sql
+    docker cp "${TEST_DIR}/${test_file}" "${PUB_CONTAINER}":/tmp/test.sql
     pub_exec -f /tmp/test.sql || echo -e "  ${RED}[DDL 執行有錯誤]${NC}"
 
     wait_for_replication
@@ -388,10 +442,44 @@ run_sequence_ddl_test() {
     echo ""
 }
 
+run_sync_test() {
+    echo ""
+    echo "============================================"
+    echo -e "${YELLOW}測試 14: Synchronous Commit 驗證 (RPO = 0)${NC}"
+    echo "============================================"
+
+    reset_environment
+
+    echo "  === 初始同步確認 ==="
+    check_subscriber_data "products"
+
+    echo ""
+    echo -e "  ${YELLOW}在 Primary 執行 INSERT...${NC}"
+    docker cp "${TEST_DIR}/14-synchronous-commit.sql" "${PUB_CONTAINER}":/tmp/test.sql
+    pub_exec -f /tmp/test.sql || echo -e "  ${RED}[SQL 執行有錯誤]${NC}"
+
+    # synchronous_commit = remote_apply 模式下不需要等待
+    echo ""
+    echo -e "  ${YELLOW}立即讀取 Standby（不等待 - 驗證 synchronous commit）...${NC}"
+    sub_exec -c "SELECT * FROM products WHERE name LIKE 'SyncTest%';"
+
+    echo ""
+    echo "  === Synchronous Replication 狀態 ==="
+    pub_exec -c "SELECT application_name, sync_state, sent_lsn, replay_lsn FROM pg_stat_replication;" || true
+
+    check_subscriber_data "products"
+    check_subscriber_status
+    check_subscriber_logs
+
+    echo ""
+    echo -e "${GREEN}測試 14 完成${NC}"
+    echo ""
+}
+
 # ===== 主流程 =====
 
 echo "=========================================="
-echo " PostgreSQL Logical Replication DDL 實驗"
+echo " PostgreSQL Replication DDL 實驗"
 echo " 模式: ${TEST_LABEL}"
 echo "=========================================="
 echo ""
@@ -412,7 +500,8 @@ if [ "${1:-}" != "" ]; then
         11) run_sequence_ddl_test "11" "11-alter-sequence.sql" "ALTER SEQUENCE" "order_number_seq" ;;
         12) run_sequence_ddl_test "12" "12-drop-sequence.sql" "DROP SEQUENCE" "order_number_seq" ;;
         13) run_sequence_test "13" "13-nextval-conflict.sql" "nextval 衝突測試" "products_id_seq" true ;;
-        *) echo "未知測試編號: $1 (可用 1-13)"; exit 1 ;;
+        14) run_sync_test ;;
+        *) echo "未知測試編號: $1 (可用 1-14)"; exit 1 ;;
     esac
     exit 0
 fi
@@ -431,6 +520,10 @@ run_sequence_ddl_test "10" "10-create-sequence.sql" "CREATE SEQUENCE" "order_num
 run_sequence_ddl_test "11" "11-alter-sequence.sql" "ALTER SEQUENCE" "order_number_seq"
 run_sequence_ddl_test "12" "12-drop-sequence.sql" "DROP SEQUENCE" "order_number_seq"
 run_sequence_test "13" "13-nextval-conflict.sql" "nextval 衝突測試" "products_id_seq" true
+
+if [ "$PHYSICAL_MODE" = true ]; then
+    run_sync_test
+fi
 
 echo ""
 echo "=========================================="
