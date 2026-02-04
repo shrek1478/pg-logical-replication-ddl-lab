@@ -1,0 +1,87 @@
+services:
+  primary:
+    build:
+      context: .
+      dockerfile: Dockerfile.pgl-ddl-deploy
+    container_name: pg-hybrid-primary
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - shared_preload_libraries=pglogical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_worker_processes=10
+      - -c
+      - hot_standby=on
+    ports:
+      - "5433:5432"
+    volumes:
+      - primary-data:/var/lib/postgresql/data
+      - ./init/hybrid-primary-init.sql:/docker-entrypoint-initdb.d/01-init.sql
+      - ./init/hybrid-primary-pg-hba.sh:/docker-entrypoint-initdb.d/02-pg-hba.sh
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
+  standby:
+    image: postgres:17
+    container_name: pg-hybrid-standby
+    environment:
+      POSTGRES_PASSWORD: postgres
+    user: postgres
+    ports:
+      - "5434:5432"
+    volumes:
+      - standby-data:/var/lib/postgresql
+      - ./init/hybrid-standby-setup.sh:/standby-setup.sh
+    entrypoint: ["/bin/bash", "/standby-setup.sh"]
+    depends_on:
+      primary:
+        condition: service_healthy
+
+  subscriber:
+    build:
+      context: .
+      dockerfile: Dockerfile.pgl-ddl-deploy
+    container_name: pg-hybrid-subscriber
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - shared_preload_libraries=pglogical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_worker_processes=10
+    ports:
+      - "5435:5432"
+    volumes:
+      - subscriber-data:/var/lib/postgresql/data
+      - ./init/hybrid-subscriber-init.sql:/docker-entrypoint-initdb.d/01-init.sql
+    depends_on:
+      primary:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  primary-data:
+  standby-data:
+  subscriber-data:

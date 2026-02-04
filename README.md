@@ -38,8 +38,8 @@ Physical replication 天生不存在 DDL 同步問題。本實驗涵蓋 **logica
 ## 實驗環境
 
 - Docker Compose，PostgreSQL instance（publisher + subscriber(s) / primary + standby）
-- 14 種測試場景（8 種 DDL + 5 種 Sequence + 1 種 Synchronous Commit），每個測試前自動重建環境確保乾淨狀態
-- 支援單一 subscriber、多 subscriber（1 pub + 2 read-only subs）及 physical replication（1 primary + 1 standby）拓撲
+- 14 種測試場景（8 種 DDL + 5 種 Sequence + 1 種 Synchronous Commit）+ 6 種 Hybrid PR+LR 測試，每個測試前自動重建環境確保乾淨狀態
+- 支援單一 subscriber、多 subscriber（1 pub + 2 read-only subs）、physical replication（1 primary + 1 standby）及 hybrid PR+LR（1 primary + 1 standby + 1 subscriber）拓撲
 
 ## 五種測試模式
 
@@ -93,6 +93,23 @@ Physical replication 天生不存在 DDL 同步問題。本實驗涵蓋 **logica
 
 使用 PG 18 原生 streaming replication（Primary + Hot Standby），驗證 physical replication 天然同步 DDL 和 sequence。包含 `synchronous_commit = remote_apply` 驗證（RPO = 0）及 `pg_ctl promote` failover 測試。
 
+### 6. Hybrid PR + LR Replication（PG 17）
+
+```bash
+./run-tests.sh --hybrid      # 全部測試
+./run-tests.sh --hybrid 1    # 單一測試
+```
+
+驗證單一 Primary 可同時輸出 Physical Replication（給 Standby）和 Logical Replication（給 Subscriber）。架構：
+
+```
+Primary (PG 17, wal_level=logical)
+├── PR (WAL Stream) ─→ Standby (PG 17, 唯讀)
+└── LR (pglogical)  ─→ Subscriber (PG 17, 只收 products 表)
+```
+
+關鍵設定：`wal_level=logical` 是 `replica` 的超集，可同時支援 PR 和 LR。
+
 ## 測試場景
 
 ### DDL 同步測試（01-08）
@@ -123,6 +140,17 @@ Physical replication 天生不存在 DDL 同步問題。本實驗涵蓋 **logica
 | # | 測試 | 說明 |
 |---|------|------|
 | 14 | Synchronous Commit | `synchronous_commit = remote_apply`，驗證 primary 寫入後 standby 立即可讀（RPO = 0） |
+
+### Hybrid PR + LR 測試（01-06，僅 Hybrid 模式）
+
+| # | 測試 | 說明 |
+|---|------|------|
+| 01 | PR + LR 同時運作 | Primary INSERT → Standby 和 Subscriber 都收到 |
+| 02 | DDL 同步差異 | Primary ADD COLUMN → Standby 有（PR）、Subscriber 無（原生 LR） |
+| 03 | UUID 無 Sequence 問題 | UUID PK 無 sequence 同步問題，三端資料筆數一致 |
+| 04 | PR Standby 唯讀 | Standby 無法 INSERT |
+| 05 | LR Subscriber 可寫 | Subscriber 可以 INSERT 自己的資料 |
+| 06 | 選擇性同步 | 新建 orders 表，PR 同步到 Standby，LR 不同步（未加入 replication set） |
 
 ## 實驗結果
 
@@ -191,6 +219,22 @@ Physical replication 天生不存在 DDL 同步問題。本實驗涵蓋 **logica
 - `pg_ctl promote` 後 standby 立即可寫入，`pg_is_in_recovery()` 從 `t` 變為 `f`
 - `synchronous_commit = remote_apply` 驗證成功：primary INSERT 後**立即**在 standby 可讀，`sent_lsn = replay_lsn`（RPO = 0）
 - 注意：`synchronous_standby_names` 不能在啟動參數中設定，否則 initdb 階段會因為等待 standby 確認而 deadlock；需在 standby 連線後動態啟用（`ALTER SYSTEM SET`）
+
+### Hybrid PR + LR 測試結果
+
+| # | 測試 | Standby（PR）| Subscriber（LR）| 結果 |
+|---|------|-------------|-----------------|------|
+| 01 | PR + LR 同時運作 | 收到 INSERT | 收到 INSERT | 成功 |
+| 02 | DDL 同步差異 | 有 weight 欄位 | 無 weight 欄位（LR 中斷） | 符合預期 |
+| 03 | UUID 無 Sequence 問題 | 8 筆資料同步 | 8 筆資料同步 | 成功 |
+| 04 | Standby 唯讀 | 拒絕 INSERT | - | 成功 |
+| 05 | Subscriber 可寫 | - | INSERT 成功（UUID 無衝突） | 成功 |
+| 06 | 選擇性同步 | orders 表存在 | orders 表不存在 | 成功 |
+
+- `wal_level=logical` 向下相容 `replica`，PR 和 LR 可在同一個 Primary 上同時運作
+- PR Standby 收到所有變更（DDL + DML + Sequence），因為是 byte-level WAL 複製
+- LR Subscriber 只收到已加入 replication set 的表的 DML，DDL 和 sequence 值不會同步
+- 測試 02 中 ADD COLUMN 後 INSERT 含新欄位資料會導致 LR 中斷（subscriber schema 不匹配），這正是 LR 的已知限制
 
 ### Sequence 同步問題與解法
 
@@ -317,13 +361,17 @@ Subscriber:  products_id_seq → last_value = 1008  （8 + 1000 buffer）
 
 使用 **PG 18 + Physical Replication**。之前鎖定 PG17 的唯一原因是 pgl_ddl_deploy 沒有 PG18 套件，走 Physical Replication 後不需要任何額外 extension，版本限制不再存在。
 
-```
-雲端 HIS Primary (PG 18)
-    │
-    │  Streaming Replication（透過 VPN）
-    │  synchronous_commit = remote_apply（RPO = 0）
-    │
-地端備援 Standby (PG 18, hot_standby = on，可讀取)
+```mermaid
+graph LR
+    subgraph 雲端
+        P[Primary<br/>PG 18<br/>db_order / db_patient / db_inventory]
+    end
+
+    subgraph 地端
+        S[Standby<br/>PG 18<br/>hot_standby = on<br/>唯讀]
+    end
+
+    P -->|PR - WAL Stream<br/>synchronous_commit = remote_apply<br/>RPO = 0| S
 ```
 
 搭配 Patroni 或 repmgr 做自動 failover 管理。
@@ -339,7 +387,76 @@ Subscriber:  products_id_seq → last_value = 1008  （8 + 1000 buffer）
 - 小版本升級只需替換 binary 重啟，有 standby 可滾動升級實現零停機
 - 大版本升級需拆掉 standby → `pg_upgrade` primary → 重建 standby，期間無備援；若不能接受停機，可改用 logical replication 做零停機跨版本遷移
 
-**Logical Replication 適合的場景**：跨版本升級（如 PG17 → PG18 零停機遷移）、選擇性資料同步、備援端需要寫入。
+### Logical Replication 適合的場景
+
+跨版本升級（如 PG17 → PG18 零停機遷移）、選擇性資料同步、備援端需要寫入、多源匯聚。
+
+#### 多院區 PR 備援 + LR 匯聚到總部
+
+各院區用 PR 做各自的備援，同時用 LR 將資料匯聚到總部資料湖做跨院分析。一個 PG instance 可以同時輸出 PR 和 LR（`wal_level=logical` 向下相容 `replica`）。
+
+```mermaid
+graph TB
+    subgraph 台北院區
+        TPE_P[台北 Primary<br/>PG 18]
+        TPE_S[台北 Standby<br/>PG 18]
+        TPE_P -->|PR - WAL Stream| TPE_S
+    end
+
+    subgraph 台中院區
+        TXG_P[台中 Primary<br/>PG 18]
+        TXG_S[台中 Standby<br/>PG 18]
+        TXG_P -->|PR - WAL Stream| TXG_S
+    end
+
+    subgraph 高雄院區
+        KHH_P[高雄 Primary<br/>PG 18]
+        KHH_S[高雄 Standby<br/>PG 18]
+        KHH_P -->|PR - WAL Stream| KHH_S
+    end
+
+    subgraph 總部
+        DW[資料湖<br/>PG 18<br/>3 個 SUBSCRIPTION]
+    end
+
+    TPE_P -.->|LR - PUBLICATION| DW
+    TXG_P -.->|LR - PUBLICATION| DW
+    KHH_P -.->|LR - PUBLICATION| DW
+```
+
+> 注意：多源匯聚需要處理 PK 衝突問題（各院區的 SERIAL id 會重複）。建議使用 UUID 主鍵或院區前綴（如 `TPE-000001`）。
+
+#### 為什麼 Standby 不能同時當 Subscriber
+
+PR 的 standby 是唯讀的，LR 的 subscription 需要寫入權限（replication worker 要 INSERT 資料），因此 standby 無法接收 subscription。
+
+```mermaid
+graph LR
+    A[台中 Primary] -.->|LR - 需要寫入| B[台北 Standby<br/>唯讀 ❌]
+    C[台北 Primary] -->|PR - WAL Stream| B
+
+    style B fill:#f66,stroke:#333,color:#fff
+```
+
+#### 擴展路徑
+
+```mermaid
+graph TB
+    direction TB
+
+    Phase1[Phase 1 - 現在<br/>單院區 PR 備援]
+    Phase2[Phase 2 - 未來<br/>多院區各自 PR 備援]
+    Phase3[Phase 3 - 未來<br/>加 LR 匯聚到總部資料湖]
+
+    Phase1 -->|增加院區| Phase2
+    Phase2 -->|總部需要跨院分析| Phase3
+
+    style Phase1 fill:#4a9,stroke:#333,color:#fff
+    style Phase2 fill:#69c,stroke:#333,color:#fff
+    style Phase3 fill:#96c,stroke:#333,color:#fff
+```
+
+每個階段都是增量的，不需要打掉重建。Phase 1 的 PR 設定在 Phase 3 仍然保留，只是在 Primary 上額外加 `CREATE PUBLICATION`。
 
 ## 專案結構
 
@@ -351,6 +468,7 @@ Subscriber:  products_id_seq → last_value = 1008  （8 + 1000 buffer）
 ├── docker-compose.pgl-ddl-deploy.yml       # pgl_ddl_deploy 環境 (1 pub + 1 sub)
 ├── docker-compose.pgl-ddl-deploy-multi.yml # pgl_ddl_deploy 環境 (1 pub + 2 read-only subs)
 ├── docker-compose.physical-replication.yml # Physical Replication 環境 (1 primary + 1 standby)
+├── docker-compose.hybrid-replication.yml   # Hybrid PR+LR 環境 (1 primary + 1 standby + 1 subscriber)
 ├── init/
 │   ├── publisher-init.sql                  # pglogical publisher 初始化
 │   ├── subscriber-init.sql                 # pglogical subscriber 初始化
@@ -360,8 +478,12 @@ Subscriber:  products_id_seq → last_value = 1008  （8 + 1000 buffer）
 │   ├── pgl-ddl-deploy-subscriber2-init.sql # pgl_ddl_deploy subscriber-2 初始化 (多 sub)
 │   ├── physical-primary-init.sql           # Physical Replication primary 初始化
 │   ├── physical-primary-pg-hba.sh          # Physical Replication pg_hba + replicator user
-│   └── physical-standby-setup.sh           # Physical Replication standby pg_basebackup 啟動
-├── run-tests.sh                            # 測試執行腳本（支援 5 種模式）
+│   ├── physical-standby-setup.sh           # Physical Replication standby pg_basebackup 啟動
+│   ├── hybrid-primary-init.sql             # Hybrid primary 初始化 (pglogical + products)
+│   ├── hybrid-primary-pg-hba.sh            # Hybrid primary pg_hba + replicator user
+│   ├── hybrid-standby-setup.sh             # Hybrid standby pg_basebackup 啟動
+│   └── hybrid-subscriber-init.sql          # Hybrid subscriber 初始化 (pglogical node)
+├── run-tests.sh                            # 測試執行腳本（支援 6 種模式）
 ├── tests/                                  # 原生 LR 測試（裸 DDL）
 │   ├── 01~08-*.sql                         #   DDL 測試
 │   └── 09~13-*.sql                         #   Sequence 測試
@@ -371,8 +493,15 @@ Subscriber:  products_id_seq → last_value = 1008  （8 + 1000 buffer）
 ├── tests-pgl-ddl-deploy/                   # pgl_ddl_deploy 測試（裸 DDL，自動攔截）
 │   ├── 01~08-*.sql                         #   DDL 測試
 │   └── 09~13-*.sql                         #   Sequence 測試（含 synchronize_sequence）
-└── tests-physical/                         # Physical Replication 測試
-    ├── 01~08-*.sql                         #   DDL 測試（天然同步）
-    ├── 09~13-*.sql                         #   Sequence 測試（天然同步）
-    └── 14-synchronous-commit.sql           #   Synchronous Commit RPO=0 驗證
+├── tests-physical/                         # Physical Replication 測試
+│   ├── 01~08-*.sql                         #   DDL 測試（天然同步）
+│   ├── 09~13-*.sql                         #   Sequence 測試（天然同步）
+│   └── 14-synchronous-commit.sql           #   Synchronous Commit RPO=0 驗證
+└── tests-hybrid/                           # Hybrid PR+LR 測試
+    ├── 01-pr-lr-simultaneous.sql           #   PR + LR 同時運作
+    ├── 02-ddl-sync-difference.sql          #   DDL 同步差異
+    ├── 03-sequence-behavior-difference.sql #   Sequence 行為差異
+    ├── 04-pr-standby-readonly.sql          #   PR Standby 唯讀
+    ├── 05-lr-subscriber-writable.sql       #   LR Subscriber 可寫
+    └── 06-selective-sync.sql               #   選擇性同步
 ```

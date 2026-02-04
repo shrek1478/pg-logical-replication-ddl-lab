@@ -15,6 +15,7 @@ TEST_LABEL="原生 Logical Replication"
 COMPOSE_FILE="docker-compose.yml"
 MULTI_SUB=false
 PHYSICAL_MODE=false
+HYBRID_MODE=false
 
 # 模式切換
 if [ "${1:-}" = "--pglogical" ]; then
@@ -38,11 +39,19 @@ elif [ "${1:-}" = "--physical" ]; then
     COMPOSE_FILE="docker-compose.physical-replication.yml"
     PHYSICAL_MODE=true
     shift
+elif [ "${1:-}" = "--hybrid" ]; then
+    TEST_DIR="tests-hybrid"
+    TEST_LABEL="Hybrid PR + LR Replication (PG 17)"
+    COMPOSE_FILE="docker-compose.hybrid-replication.yml"
+    HYBRID_MODE=true
+    shift
 fi
 
 # 設定 publisher/primary 容器名稱
 if [ "$PHYSICAL_MODE" = true ]; then
     PUB_CONTAINER="pg-primary"
+elif [ "$HYBRID_MODE" = true ]; then
+    PUB_CONTAINER="pg-hybrid-primary"
 else
     PUB_CONTAINER="pg-publisher"
 fi
@@ -55,6 +64,8 @@ wait_for_replication() {
 pub_exec() {
     if [ "$PHYSICAL_MODE" = true ]; then
         docker exec pg-primary psql -U postgres -d postgres "$@" 2>&1
+    elif [ "$HYBRID_MODE" = true ]; then
+        docker exec pg-hybrid-primary psql -U postgres -d postgres "$@" 2>&1
     else
         docker exec pg-publisher psql -U postgres -d postgres "$@" 2>&1
     fi
@@ -63,11 +74,21 @@ pub_exec() {
 sub_exec() {
     if [ "$PHYSICAL_MODE" = true ]; then
         docker exec pg-standby psql -U postgres -d postgres "$@" 2>&1
+    elif [ "$HYBRID_MODE" = true ]; then
+        docker exec pg-hybrid-subscriber psql -U postgres -d postgres "$@" 2>&1
     elif [ "$MULTI_SUB" = true ]; then
         docker exec pg-subscriber-1 psql -U postgres -d postgres "$@" 2>&1
     else
         docker exec pg-subscriber psql -U postgres -d postgres "$@" 2>&1
     fi
+}
+
+standby_exec() {
+    docker exec pg-hybrid-standby psql -U postgres -d postgres "$@" 2>&1
+}
+
+hybrid_sub_exec() {
+    docker exec pg-hybrid-subscriber psql -U postgres -d postgres "$@" 2>&1
 }
 
 sub1_exec() {
@@ -228,6 +249,40 @@ reset_environment() {
         sleep 2
         echo "  === Streaming Replication 狀態 ==="
         pub_exec -c "SELECT application_name, state, sync_state FROM pg_stat_replication;" || true
+    elif [ "$HYBRID_MODE" = true ]; then
+        # 等待 primary 就緒
+        until docker exec pg-hybrid-primary pg_isready -U postgres &>/dev/null; do sleep 1; done
+        # 等待 standby 就緒
+        until docker exec pg-hybrid-standby pg_isready -U postgres &>/dev/null; do sleep 1; done
+        # 等待 subscriber 就緒
+        until docker exec pg-hybrid-subscriber pg_isready -U postgres &>/dev/null; do sleep 1; done
+
+        # 等待 streaming replication 建立（PR）
+        echo "等待 streaming replication 建立..."
+        for i in $(seq 1 30); do
+            if pub_exec -c "SELECT 1 FROM pg_stat_replication WHERE application_name = 'standby1';" | grep -q "1"; then
+                break
+            fi
+            sleep 1
+        done
+
+        # 建立 pglogical subscription（LR）
+        echo "建立 pglogical subscription..."
+        sleep 3
+        hybrid_sub_exec -c "SELECT pglogical.create_subscription(
+            subscription_name := 'hybrid_sub',
+            provider_dsn := 'host=pg-hybrid-primary port=5432 dbname=postgres user=postgres password=postgres'
+        );" || echo -e "${RED}建立 subscription 失敗${NC}"
+
+        # 等待初始同步完成
+        echo "等待初始資料同步..."
+        sleep 8
+
+        echo "  === PR Streaming Replication 狀態 ==="
+        pub_exec -c "SELECT application_name, state, sync_state FROM pg_stat_replication;" || true
+        echo ""
+        echo "  === LR Subscription 狀態 ==="
+        hybrid_sub_exec -c "SELECT subscription_name, status, slot_name FROM pglogical.show_subscription_status();" || true
     else
 
     # 等待 publisher 就緒
@@ -487,6 +542,143 @@ run_sync_test() {
     echo ""
 }
 
+run_hybrid_test() {
+    local test_num=$1
+    local test_file=$2
+    local test_name=$3
+
+    echo ""
+    echo "============================================"
+    echo -e "${YELLOW}測試 ${test_num}: ${test_name}${NC}"
+    echo "============================================"
+
+    reset_environment
+
+    echo "  === 初始同步確認 ==="
+    echo ""
+    echo "  === Primary 端 products 資料 ==="
+    pub_exec -c "SELECT * FROM products;" || true
+    echo ""
+    echo "  === Standby 端 products 資料（PR）==="
+    standby_exec -c "SELECT * FROM products;" || true
+    echo ""
+    echo "  === Subscriber 端 products 資料（LR）==="
+    hybrid_sub_exec -c "SELECT * FROM products;" || true
+
+    echo ""
+    echo -e "  ${YELLOW}執行 SQL...${NC}"
+    docker cp "${TEST_DIR}/${test_file}" "${PUB_CONTAINER}":/tmp/test.sql
+    pub_exec -f /tmp/test.sql || echo -e "  ${RED}[SQL 執行有錯誤]${NC}"
+
+    wait_for_replication
+
+    case $test_num in
+        01)
+            # PR + LR 同時運作：兩邊都應該收到新資料
+            echo ""
+            echo "  === Primary 端 products 資料 ==="
+            pub_exec -c "SELECT * FROM products;" || true
+            echo ""
+            echo "  === Standby 端 products 資料（PR）==="
+            standby_exec -c "SELECT * FROM products;" || true
+            echo ""
+            echo "  === Subscriber 端 products 資料（LR）==="
+            hybrid_sub_exec -c "SELECT * FROM products;" || true
+            ;;
+        02)
+            # DDL 同步差異：Standby 有 weight 欄位、Subscriber 沒有
+            echo ""
+            echo "  === Primary 端 products schema ==="
+            pub_exec -c "\d products" || true
+            echo ""
+            echo "  === Standby 端 products schema（PR - 應有 weight）==="
+            standby_exec -c "\d products" || true
+            echo ""
+            echo "  === Subscriber 端 products schema（LR - 應無 weight）==="
+            hybrid_sub_exec -c "\d products" || true
+            echo ""
+            echo "  === Primary 端 products 資料 ==="
+            pub_exec -c "SELECT * FROM products;" || true
+            echo ""
+            echo "  === Standby 端 products 資料（PR）==="
+            standby_exec -c "SELECT * FROM products;" || true
+            echo ""
+            echo "  === Subscriber 端 products 資料（LR）==="
+            hybrid_sub_exec -c "SELECT * FROM products;" || true
+
+            # 檢查 subscriber 的 replication 是否中斷
+            echo ""
+            echo "  === Subscriber container 最近 log ==="
+            docker logs pg-hybrid-subscriber --tail 20 2>&1 | grep -i -E "error|conflict|mismatch|cannot|fail" || echo "  [OK] 無錯誤日誌"
+            ;;
+        03)
+            # UUID 無 Sequence 問題
+            echo ""
+            echo "  === Primary 端 products 資料（UUID PK）==="
+            pub_exec -c "SELECT id, name, price FROM products;" || true
+            echo ""
+            echo "  === Standby 端 products 資料（PR - UUID 相同）==="
+            standby_exec -c "SELECT id, name, price FROM products;" || true
+            echo ""
+            echo "  === Subscriber 端 products 資料（LR - UUID 相同，無 sequence 問題）==="
+            hybrid_sub_exec -c "SELECT id, name, price FROM products;" || true
+
+            # 驗證三端資料筆數一致
+            echo ""
+            echo "  === 資料筆數比較 ==="
+            echo -n "  Primary:    "; pub_exec -t -c "SELECT count(*) FROM products;" || true
+            echo -n "  Standby:    "; standby_exec -t -c "SELECT count(*) FROM products;" || true
+            echo -n "  Subscriber: "; hybrid_sub_exec -t -c "SELECT count(*) FROM products;" || true
+            ;;
+        04)
+            # PR Standby 唯讀
+            echo ""
+            echo -e "  ${YELLOW}在 Standby 端嘗試 INSERT（應失敗 - 唯讀）...${NC}"
+            standby_exec -c "INSERT INTO products (name, price) VALUES ('SHOULD_FAIL', 0);" 2>&1 && \
+                echo -e "  ${RED}[FAIL] Standby 不是唯讀！${NC}" || \
+                echo -e "  ${GREEN}[OK] Standby 拒絕寫入（唯讀 hot standby）${NC}"
+            ;;
+        05)
+            # LR Subscriber 可寫
+            echo ""
+            echo -e "  ${YELLOW}在 Subscriber 端嘗試 INSERT（應成功 - LR subscriber 可寫，UUID 無衝突）...${NC}"
+            hybrid_sub_exec -c "INSERT INTO products (name, price) VALUES ('SubOnly', 77.77);" 2>&1 && \
+                echo -e "  ${GREEN}[OK] Subscriber INSERT 成功${NC}" || \
+                echo -e "  ${RED}[FAIL] Subscriber INSERT 失敗${NC}"
+            echo ""
+            echo "  === Subscriber 端 products 資料（應包含 SubOnly）==="
+            hybrid_sub_exec -c "SELECT * FROM products;" || true
+            echo ""
+            echo "  === Primary 端 products 資料（不應包含 SubOnly - LR 是單向的）==="
+            pub_exec -c "SELECT * FROM products;" || true
+            ;;
+        06)
+            # 選擇性同步
+            echo ""
+            echo "  === Primary 端 orders 資料 ==="
+            pub_exec -c "SELECT * FROM orders;" || true
+            echo ""
+            echo "  === Standby 端 orders 資料（PR - 應有）==="
+            standby_exec -c "SELECT * FROM orders;" || true
+            echo ""
+            echo "  === Subscriber 端 orders 表（LR - 應不存在）==="
+            hybrid_sub_exec -c "SELECT * FROM orders;" 2>&1 || echo -e "  ${GREEN}[OK] orders 表不存在（未加入 replication set）${NC}"
+            ;;
+    esac
+
+    # 共通狀態檢查
+    echo ""
+    echo "  === PR Replication 狀態 ==="
+    pub_exec -c "SELECT application_name, client_addr, state, sync_state FROM pg_stat_replication;" || true
+    echo ""
+    echo "  === LR Subscription 狀態 ==="
+    hybrid_sub_exec -c "SELECT subscription_name, status, slot_name FROM pglogical.show_subscription_status();" || true
+
+    echo ""
+    echo -e "${GREEN}測試 ${test_num} 完成${NC}"
+    echo ""
+}
+
 # ===== 主流程 =====
 
 echo "=========================================="
@@ -497,43 +689,64 @@ echo ""
 
 # 如果指定了測試編號，只跑該測試
 if [ "${1:-}" != "" ]; then
-    case $1 in
-        1) run_test "01" "01-add-column.sql" "ADD COLUMN" ;;
-        2) run_test "02" "02-drop-column.sql" "DROP COLUMN" ;;
-        3) run_test "03" "03-alter-column-type.sql" "ALTER COLUMN TYPE" ;;
-        4) run_test "04" "04-add-index.sql" "CREATE INDEX" ;;
-        5) run_test "05" "05-create-table.sql" "CREATE TABLE" ;;
-        6) run_test "06" "06-drop-table.sql" "DROP TABLE" ;;
-        7) run_test "07" "07-rename-column.sql" "RENAME COLUMN" ;;
-        8) run_test "08" "08-rename-table.sql" "RENAME TABLE" ;;
-        9) run_sequence_test "09" "09-sequence-value.sql" "SERIAL SEQUENCE 值同步" "products_id_seq" ;;
-        10) run_sequence_ddl_test "10" "10-create-sequence.sql" "CREATE SEQUENCE" "order_number_seq" ;;
-        11) run_sequence_ddl_test "11" "11-alter-sequence.sql" "ALTER SEQUENCE" "order_number_seq" ;;
-        12) run_sequence_ddl_test "12" "12-drop-sequence.sql" "DROP SEQUENCE" "order_number_seq" ;;
-        13) run_sequence_test "13" "13-nextval-conflict.sql" "nextval 衝突測試" "products_id_seq" true ;;
-        14) run_sync_test ;;
-        *) echo "未知測試編號: $1 (可用 1-14)"; exit 1 ;;
-    esac
+    if [ "$HYBRID_MODE" = true ]; then
+        case $1 in
+            1) run_hybrid_test "01" "01-pr-lr-simultaneous.sql" "PR + LR 同時運作" ;;
+            2) run_hybrid_test "02" "02-ddl-sync-difference.sql" "DDL 同步差異" ;;
+            3) run_hybrid_test "03" "03-sequence-behavior-difference.sql" "UUID 無 Sequence 問題" ;;
+            4) run_hybrid_test "04" "04-pr-standby-readonly.sql" "PR Standby 唯讀" ;;
+            5) run_hybrid_test "05" "05-lr-subscriber-writable.sql" "LR Subscriber 可寫" ;;
+            6) run_hybrid_test "06" "06-selective-sync.sql" "選擇性同步" ;;
+            *) echo "未知測試編號: $1 (可用 1-6)"; exit 1 ;;
+        esac
+    else
+        case $1 in
+            1) run_test "01" "01-add-column.sql" "ADD COLUMN" ;;
+            2) run_test "02" "02-drop-column.sql" "DROP COLUMN" ;;
+            3) run_test "03" "03-alter-column-type.sql" "ALTER COLUMN TYPE" ;;
+            4) run_test "04" "04-add-index.sql" "CREATE INDEX" ;;
+            5) run_test "05" "05-create-table.sql" "CREATE TABLE" ;;
+            6) run_test "06" "06-drop-table.sql" "DROP TABLE" ;;
+            7) run_test "07" "07-rename-column.sql" "RENAME COLUMN" ;;
+            8) run_test "08" "08-rename-table.sql" "RENAME TABLE" ;;
+            9) run_sequence_test "09" "09-sequence-value.sql" "SERIAL SEQUENCE 值同步" "products_id_seq" ;;
+            10) run_sequence_ddl_test "10" "10-create-sequence.sql" "CREATE SEQUENCE" "order_number_seq" ;;
+            11) run_sequence_ddl_test "11" "11-alter-sequence.sql" "ALTER SEQUENCE" "order_number_seq" ;;
+            12) run_sequence_ddl_test "12" "12-drop-sequence.sql" "DROP SEQUENCE" "order_number_seq" ;;
+            13) run_sequence_test "13" "13-nextval-conflict.sql" "nextval 衝突測試" "products_id_seq" true ;;
+            14) run_sync_test ;;
+            *) echo "未知測試編號: $1 (可用 1-14)"; exit 1 ;;
+        esac
+    fi
     exit 0
 fi
 
 # 跑全部測試
-run_test "01" "01-add-column.sql" "ADD COLUMN"
-run_test "02" "02-drop-column.sql" "DROP COLUMN"
-run_test "03" "03-alter-column-type.sql" "ALTER COLUMN TYPE"
-run_test "04" "04-add-index.sql" "CREATE INDEX"
-run_test "05" "05-create-table.sql" "CREATE TABLE"
-run_test "06" "06-drop-table.sql" "DROP TABLE"
-run_test "07" "07-rename-column.sql" "RENAME COLUMN"
-run_test "08" "08-rename-table.sql" "RENAME TABLE"
-run_sequence_test "09" "09-sequence-value.sql" "SERIAL SEQUENCE 值同步" "products_id_seq"
-run_sequence_ddl_test "10" "10-create-sequence.sql" "CREATE SEQUENCE" "order_number_seq"
-run_sequence_ddl_test "11" "11-alter-sequence.sql" "ALTER SEQUENCE" "order_number_seq"
-run_sequence_ddl_test "12" "12-drop-sequence.sql" "DROP SEQUENCE" "order_number_seq"
-run_sequence_test "13" "13-nextval-conflict.sql" "nextval 衝突測試" "products_id_seq" true
+if [ "$HYBRID_MODE" = true ]; then
+    run_hybrid_test "01" "01-pr-lr-simultaneous.sql" "PR + LR 同時運作"
+    run_hybrid_test "02" "02-ddl-sync-difference.sql" "DDL 同步差異"
+    run_hybrid_test "03" "03-sequence-behavior-difference.sql" "UUID 無 Sequence 問題"
+    run_hybrid_test "04" "04-pr-standby-readonly.sql" "PR Standby 唯讀"
+    run_hybrid_test "05" "05-lr-subscriber-writable.sql" "LR Subscriber 可寫"
+    run_hybrid_test "06" "06-selective-sync.sql" "選擇性同步"
+else
+    run_test "01" "01-add-column.sql" "ADD COLUMN"
+    run_test "02" "02-drop-column.sql" "DROP COLUMN"
+    run_test "03" "03-alter-column-type.sql" "ALTER COLUMN TYPE"
+    run_test "04" "04-add-index.sql" "CREATE INDEX"
+    run_test "05" "05-create-table.sql" "CREATE TABLE"
+    run_test "06" "06-drop-table.sql" "DROP TABLE"
+    run_test "07" "07-rename-column.sql" "RENAME COLUMN"
+    run_test "08" "08-rename-table.sql" "RENAME TABLE"
+    run_sequence_test "09" "09-sequence-value.sql" "SERIAL SEQUENCE 值同步" "products_id_seq"
+    run_sequence_ddl_test "10" "10-create-sequence.sql" "CREATE SEQUENCE" "order_number_seq"
+    run_sequence_ddl_test "11" "11-alter-sequence.sql" "ALTER SEQUENCE" "order_number_seq"
+    run_sequence_ddl_test "12" "12-drop-sequence.sql" "DROP SEQUENCE" "order_number_seq"
+    run_sequence_test "13" "13-nextval-conflict.sql" "nextval 衝突測試" "products_id_seq" true
 
-if [ "$PHYSICAL_MODE" = true ]; then
-    run_sync_test
+    if [ "$PHYSICAL_MODE" = true ]; then
+        run_sync_test
+    fi
 fi
 
 echo ""
