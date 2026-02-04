@@ -21,8 +21,8 @@ chmod 600 ~/.pgpass
 echo "Running pg_basebackup from primary..."
 pg_basebackup -h pg-primary -U replicator -D "$PGDATA" -Fp -Xs -P -R
 
-# Set application_name for synchronous replication
-echo "primary_conninfo = 'host=pg-primary port=5432 user=replicator password=replicator application_name=standby1'" >> "$PGDATA/postgresql.auto.conf"
+# Add application_name to existing primary_conninfo (written by pg_basebackup -R)
+sed -i "s|primary_conninfo = '\(.*\)'|primary_conninfo = '\1 application_name=standby1'|" "$PGDATA/postgresql.auto.conf"
 
 echo "Standby ready, starting PostgreSQL..."
 exec postgres
