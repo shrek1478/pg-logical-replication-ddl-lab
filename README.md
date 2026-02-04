@@ -2,13 +2,45 @@
 
 驗證 PostgreSQL logical replication 不支援 DDL 同步的問題，並測試兩種解決方案。
 
+## 背景知識
+
+### PostgreSQL Replication 類型
+
+PostgreSQL 預設**不開啟任何 replication**，是單機模式。要使用 replication 需要手動設定：
+
+| | Physical Replication | Logical Replication |
+|---|---|---|
+| 複製單位 | 整個 cluster（WAL bytes） | 指定表的 DML（INSERT/UPDATE/DELETE） |
+| DDL 同步 | 自動（byte-level 複製，DDL 造成的檔案變更包含在內） | **不支援**（本實驗要解決的問題） |
+| Subscriber 可寫 | 不行（唯讀 standby） | 可以 |
+| 設定方式 | `wal_level=replica` + `pg_basebackup` | `wal_level=logical` + `PUBLICATION` / `SUBSCRIPTION` |
+| 典型用途 | HA / 災備 | 跨版本遷移、部分表同步、多資料中心 |
+
+Physical replication 天生不存在 DDL 同步問題。本實驗聚焦於 **logical replication 的 DDL 同步限制及解決方案**。
+
+### 解決方案的層級關係
+
+```
+┌─────────────────────────────┐
+│  pgl_ddl_deploy             │  ← 自動化層（event trigger 攔截 DDL）
+├─────────────────────────────┤
+│  pglogical                  │  ← 傳輸層（replicate_ddl_command 送 DDL）
+├─────────────────────────────┤
+│  PostgreSQL Logical Repl.   │  ← 基礎層（WAL 解碼、DML 同步）
+└─────────────────────────────┘
+```
+
+- **pglogical**（2ndQuadrant/EDB）：提供 `replicate_ddl_command()` 函式，可以將 DDL 透過 replication 送到 subscriber 執行，但必須**手動**將每個 DDL 包在函式呼叫中
+- **pgl_ddl_deploy**（Enova）：建構在 pglogical 之上，透過 PostgreSQL event trigger **自動攔截** DDL，再呼叫 `pglogical.replicate_ddl_command()` 同步，不需要手動包裹
+- pgl_ddl_deploy **必須依賴 pglogical**，本身不具備任何 replication 能力
+
 ## 實驗環境
 
 - Docker Compose，PostgreSQL instance（publisher + subscriber(s)）
 - 8 種 DDL 場景，每個測試前自動重建環境確保乾淨狀態
 - 支援單一 subscriber 及多 subscriber（1 pub + 2 read-only subs）拓撲
 
-## 三種測試模式
+## 四種測試模式
 
 ### 1. 原生 Logical Replication（PG 18）
 
@@ -98,7 +130,9 @@
 
 - 8/8 場景全部通過（加入 CREATE INDEX tag 後）
 - 透過 event trigger **自動攔截** DDL，不需要手動包裹
-- 需要注意 `create_tags` / `drop_tags` 的設定，預設不含所有 DDL 類型
+- 需要注意 `pgl_ddl_deploy.set_configs` 中 `create_tags` / `drop_tags` 的設定，預設不含所有 DDL 類型
+- `pgl_ddl_deploy.set_configs` 是 pgl_ddl_deploy 自己的設定表（非 pglogical），控制哪些 DDL 類型要攔截並同步到哪個 replication set
+- CREATE INDEX 能同步的關鍵：預設 `create_tags` 不含 `CREATE INDEX`，需手動加入 `CREATE INDEX`/`ALTER INDEX` 到 `create_tags`、`DROP INDEX` 到 `drop_tags`
 - 目前最高支援 PG 17，尚無 PG 18 套件
 
 ### 多 Subscriber 拓撲的特性
