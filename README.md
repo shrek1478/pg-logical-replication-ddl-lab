@@ -228,6 +228,95 @@ Subscriber:  products_id_seq → last_value = 1008  （8 + 1000 buffer）
 - `synchronize_sequence()` 需要**定期呼叫**才能保持值同步（例如透過 cron job 或 pg_cron）
 - 每次同步都會在 subscriber 端增加 ~1000 的 buffer，因此 id 不會是連續的
 
+## 研究結論（2026-02-04）
+
+### PG18 原生 Logical Replication 不支援 Sequence 同步
+
+經查證 PostgreSQL 18 官方文件，**PG18 的 logical replication 明確不支援 sequence 同步**：
+
+> "Sequence data is not replicated."
+
+- `CREATE SUBSCRIPTION` 沒有任何 sequence 相關參數
+- **Sequence 原生同步是 PostgreSQL 19 的功能**（2025 年 10-11 月 commit），語法為 `CREATE PUBLICATION ... FOR ALL TABLES, ALL SEQUENCES` + `ALTER SUBSCRIPTION ... REFRESH SEQUENCES`
+- PG19 引入專用 sequencesync worker，可自動批次同步 sequence 值（10,000 sequences ≈ 1 秒）
+
+### PG18 + pglogical 的 Sequence 同步測試結果
+
+在 PG18 + pglogical 環境下執行 tests 09-13，**全部通過**：
+
+| # | 測試 | 結果 | 說明 |
+|---|------|------|------|
+| 09 | Sequence 值同步 | ✅ | Publisher `last_value=8`, Subscriber `last_value=1008`（+1000 buffer） |
+| 10 | CREATE SEQUENCE | ✅ | 透過 `replicate_ddl_command` 成功同步 DDL |
+| 11 | ALTER SEQUENCE | ✅ | `INCREMENT BY 5, RESTART WITH 2000` 正確同步 |
+| 12 | DROP SEQUENCE | ✅ | 兩端都成功刪除 |
+| 13 | Failover INSERT | ✅ | Subscriber INSERT 取得 `id=1009`，無 PK 衝突 |
+
+### Logical Replication 下的最完整自動化方案
+
+在 PG19 出來之前，若必須使用 logical replication 並需要 sequence 同步，最完整的 stack 為：
+
+| 層級 | 元件 | 負責 |
+|------|------|------|
+| 基底 | PG17 + 原生 LR | DML（row data）同步 |
+| 傳輸 | pglogical | `replicate_ddl_command` + `synchronize_sequence` |
+| DDL 自動化 | pgl_ddl_deploy | event trigger 攔截 DDL，免手動包裝 |
+| 值同步排程 | pg_cron | 定期呼叫 `synchronize_sequence()` |
+
+> 注意：pgl_ddl_deploy 目前最高支援 PG17，因此整個 stack 鎖定在 PG17。
+
+**缺點**：四個 extension 疊加，維護複雜度高。升級到 PG19 後可用原生 `FOR ALL SEQUENCES` 取代 pglogical + pg_cron 兩層。
+
+### 但是：你真的需要 Logical Replication 嗎？
+
+對於**主系統 + 備援**（Active-Passive）的場景，如果符合以下條件：
+
+- 雲地 PG 版本一致
+- 備援端只需唯讀
+- 需要全資料同步
+- RPO ≈ 0（不能丟資料）
+
+**Physical（Streaming）Replication 是更好的選擇**：
+
+| | Physical Replication | Logical Replication |
+|---|---|---|
+| Sequence 同步 | ✅ 天然支援 | ❌ 需 pglogical + pg_cron |
+| DDL 同步 | ✅ 天然支援 | ❌ 需 pgl_ddl_deploy |
+| 設定複雜度 | 低 | 高（四層 extension） |
+| Failover 速度 | 快（promote standby） | 慢（需處理 sequence、subscription） |
+| RPO = 0 | ✅ synchronous mode | 難以保證 |
+| 跨版本支援 | ❌ 必須相同版本 | ✅ |
+| 選擇性同步 | ❌ 整庫複製 | ✅ 可選表 |
+| Replica 可寫入 | ❌ | ✅ |
+
+### 建議架構（醫療系統雲地備援）
+
+使用 **PG 18 + Physical Replication**。之前鎖定 PG17 的唯一原因是 pgl_ddl_deploy 沒有 PG18 套件，走 Physical Replication 後不需要任何額外 extension，版本限制不再存在。
+
+```
+雲端 HIS Primary (PG 18)
+    │
+    │  Streaming Replication（透過 VPN）
+    │  synchronous_commit = remote_apply（RPO = 0）
+    │
+地端備援 Standby (PG 18, hot_standby = on，可讀取)
+```
+
+搭配 Patroni 或 repmgr 做自動 failover 管理。
+
+**選擇 PG 18 的理由**：
+- Physical Replication 不依賴任何 extension，無版本限制
+- PG 18 的 `pg_createsubscriber --all` 可將 physical standby 一鍵轉成 logical subscriber，未來大版本升級時有用
+- PG 18 replication 衝突記錄改進，有助於問題排查
+
+**Physical Replication 補充**：
+- Primary 和 Standby 可使用不同的 storage（如雲端 SSD + 地端 NAS），兩邊各自獨立
+- 主版本（major version）相同即可，小版本（minor version）可不同（如 Primary 18.2 + Standby 18.5）
+- 小版本升級只需替換 binary 重啟，有 standby 可滾動升級實現零停機
+- 大版本升級需拆掉 standby → `pg_upgrade` primary → 重建 standby，期間無備援；若不能接受停機，可改用 logical replication 做零停機跨版本遷移
+
+**Logical Replication 適合的場景**：跨版本升級（如 PG17 → PG18 零停機遷移）、選擇性資料同步、備援端需要寫入。
+
 ## 專案結構
 
 ```
