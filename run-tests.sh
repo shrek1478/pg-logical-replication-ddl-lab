@@ -13,6 +13,7 @@ NC='\033[0m'
 TEST_DIR="tests"
 TEST_LABEL="原生 Logical Replication"
 COMPOSE_FILE="docker-compose.yml"
+MULTI_SUB=false
 
 # 模式切換
 if [ "${1:-}" = "--pglogical" ]; then
@@ -23,6 +24,12 @@ elif [ "${1:-}" = "--pgl-ddl-deploy" ]; then
     TEST_DIR="tests-pgl-ddl-deploy"
     TEST_LABEL="pgl_ddl_deploy (自動 DDL replication, PG 17)"
     COMPOSE_FILE="docker-compose.pgl-ddl-deploy.yml"
+    shift
+elif [ "${1:-}" = "--pgl-ddl-deploy-multi" ]; then
+    TEST_DIR="tests-pgl-ddl-deploy"
+    TEST_LABEL="pgl_ddl_deploy (1 Publisher + 2 Read-Only Subscribers, PG 17)"
+    COMPOSE_FILE="docker-compose.pgl-ddl-deploy-multi.yml"
+    MULTI_SUB=true
     shift
 fi
 
@@ -36,12 +43,30 @@ pub_exec() {
 }
 
 sub_exec() {
-    docker exec pg-subscriber psql -U postgres -d postgres "$@" 2>&1
+    if [ "$MULTI_SUB" = true ]; then
+        docker exec pg-subscriber-1 psql -U postgres -d postgres "$@" 2>&1
+    else
+        docker exec pg-subscriber psql -U postgres -d postgres "$@" 2>&1
+    fi
+}
+
+sub1_exec() {
+    docker exec pg-subscriber-1 psql -U postgres -d postgres "$@" 2>&1
+}
+
+sub2_exec() {
+    docker exec pg-subscriber-2 psql -U postgres -d postgres "$@" 2>&1
 }
 
 check_subscriber_status() {
     echo ""
-    if [ "$TEST_DIR" = "tests-pglogical" ] || [ "$TEST_DIR" = "tests-pgl-ddl-deploy" ]; then
+    if [ "$MULTI_SUB" = true ]; then
+        echo "  === Subscriber-1 pglogical subscription 狀態 ==="
+        sub1_exec -c "SELECT subscription_name, status, slot_name FROM pglogical.show_subscription_status();" || true
+        echo ""
+        echo "  === Subscriber-2 pglogical subscription 狀態 ==="
+        sub2_exec -c "SELECT subscription_name, status, slot_name FROM pglogical.show_subscription_status();" || true
+    elif [ "$TEST_DIR" = "tests-pglogical" ] || [ "$TEST_DIR" = "tests-pgl-ddl-deploy" ]; then
         echo "  === Subscriber 端 pglogical subscription 狀態 ==="
         sub_exec -c "SELECT subscription_name, status, slot_name FROM pglogical.show_subscription_status();" || true
     else
@@ -55,28 +80,75 @@ check_subscriber_status() {
 
 check_subscriber_data() {
     local table=$1
-    echo ""
-    echo "  === Subscriber 端 ${table} 資料 ==="
-    sub_exec -c "SELECT * FROM ${table};" || echo "  [ERROR] 無法查詢 ${table}"
-    echo ""
-    echo "  === Publisher 端 ${table} 資料 ==="
-    pub_exec -c "SELECT * FROM ${table};" || echo "  [ERROR] 無法查詢 ${table}"
+    if [ "$MULTI_SUB" = true ]; then
+        echo ""
+        echo "  === Publisher 端 ${table} 資料 ==="
+        pub_exec -c "SELECT * FROM ${table};" || echo "  [ERROR] 無法查詢 ${table}"
+        echo ""
+        echo "  === Subscriber-1 端 ${table} 資料 ==="
+        sub1_exec -c "SELECT * FROM ${table};" || echo "  [ERROR] 無法查詢 ${table}"
+        echo ""
+        echo "  === Subscriber-2 端 ${table} 資料 ==="
+        sub2_exec -c "SELECT * FROM ${table};" || echo "  [ERROR] 無法查詢 ${table}"
+    else
+        echo ""
+        echo "  === Subscriber 端 ${table} 資料 ==="
+        sub_exec -c "SELECT * FROM ${table};" || echo "  [ERROR] 無法查詢 ${table}"
+        echo ""
+        echo "  === Publisher 端 ${table} 資料 ==="
+        pub_exec -c "SELECT * FROM ${table};" || echo "  [ERROR] 無法查詢 ${table}"
+    fi
 }
 
 check_subscriber_schema() {
     local table=$1
-    echo ""
-    echo "  === Subscriber 端 ${table} schema ==="
-    sub_exec -c "\d ${table}" || echo "  [ERROR] 表 ${table} 不存在"
-    echo ""
-    echo "  === Publisher 端 ${table} schema ==="
-    pub_exec -c "\d ${table}" || echo "  [ERROR] 表 ${table} 不存在"
+    if [ "$MULTI_SUB" = true ]; then
+        echo ""
+        echo "  === Publisher 端 ${table} schema ==="
+        pub_exec -c "\d ${table}" || echo "  [ERROR] 表 ${table} 不存在"
+        echo ""
+        echo "  === Subscriber-1 端 ${table} schema ==="
+        sub1_exec -c "\d ${table}" || echo "  [ERROR] 表 ${table} 不存在"
+        echo ""
+        echo "  === Subscriber-2 端 ${table} schema ==="
+        sub2_exec -c "\d ${table}" || echo "  [ERROR] 表 ${table} 不存在"
+    else
+        echo ""
+        echo "  === Subscriber 端 ${table} schema ==="
+        sub_exec -c "\d ${table}" || echo "  [ERROR] 表 ${table} 不存在"
+        echo ""
+        echo "  === Publisher 端 ${table} schema ==="
+        pub_exec -c "\d ${table}" || echo "  [ERROR] 表 ${table} 不存在"
+    fi
 }
 
 check_subscriber_logs() {
     echo ""
-    echo "  === Subscriber container 最近 log ==="
-    docker logs pg-subscriber --tail 20 2>&1 | grep -i -E "error|conflict|mismatch|cannot|fail" || echo "  [OK] 無錯誤日誌"
+    if [ "$MULTI_SUB" = true ]; then
+        echo "  === Subscriber-1 container 最近 log ==="
+        docker logs pg-subscriber-1 --tail 20 2>&1 | grep -i -E "error|conflict|mismatch|cannot|fail" || echo "  [OK] 無錯誤日誌"
+        echo ""
+        echo "  === Subscriber-2 container 最近 log ==="
+        docker logs pg-subscriber-2 --tail 20 2>&1 | grep -i -E "error|conflict|mismatch|cannot|fail" || echo "  [OK] 無錯誤日誌"
+    else
+        echo "  === Subscriber container 最近 log ==="
+        docker logs pg-subscriber --tail 20 2>&1 | grep -i -E "error|conflict|mismatch|cannot|fail" || echo "  [OK] 無錯誤日誌"
+    fi
+}
+
+check_read_only() {
+    echo ""
+    echo "  === 驗證 Subscriber Read-Only 狀態 ==="
+    echo ""
+    echo "  -- Subscriber-1: 嘗試寫入 --"
+    sub1_exec -c "INSERT INTO products (name, price) VALUES ('SHOULD_FAIL', 0);" 2>&1 && \
+        echo -e "  ${RED}[FAIL] Subscriber-1 不是 read-only!${NC}" || \
+        echo -e "  ${GREEN}[OK] Subscriber-1 拒絕寫入 (read-only)${NC}"
+    echo ""
+    echo "  -- Subscriber-2: 嘗試寫入 --"
+    sub2_exec -c "INSERT INTO products (name, price) VALUES ('SHOULD_FAIL', 0);" 2>&1 && \
+        echo -e "  ${RED}[FAIL] Subscriber-2 不是 read-only!${NC}" || \
+        echo -e "  ${GREEN}[OK] Subscriber-2 拒絕寫入 (read-only)${NC}"
 }
 
 reset_environment() {
@@ -87,22 +159,52 @@ reset_environment() {
 
     # 等待 publisher 就緒
     until docker exec pg-publisher pg_isready -U postgres &>/dev/null; do sleep 1; done
-    # 等待 subscriber 就緒
-    until docker exec pg-subscriber pg_isready -U postgres &>/dev/null; do sleep 1; done
 
-    # pglogical 模式: server 啟動後才能建立 subscription
-    if [ "$TEST_DIR" = "tests-pglogical" ] || [ "$TEST_DIR" = "tests-pgl-ddl-deploy" ]; then
-        echo "建立 pglogical subscription..."
+    if [ "$MULTI_SUB" = true ]; then
+        # 等待兩個 subscriber 就緒
+        until docker exec pg-subscriber-1 pg_isready -U postgres &>/dev/null; do sleep 1; done
+        until docker exec pg-subscriber-2 pg_isready -U postgres &>/dev/null; do sleep 1; done
+
+        echo "建立 pglogical subscriptions (2 subscribers)..."
         sleep 3
-        sub_exec -c "SELECT pglogical.create_subscription(
-            subscription_name := 'my_sub',
+        sub1_exec -c "SELECT pglogical.create_subscription(
+            subscription_name := 'sub1',
             provider_dsn := 'host=publisher port=5432 dbname=postgres user=postgres password=postgres'
-        );" || echo -e "${RED}建立 subscription 失敗${NC}"
-    fi
+        );" || echo -e "${RED}建立 subscriber-1 subscription 失敗${NC}"
 
-    # 等待初始同步完成
-    echo "等待初始資料同步..."
-    sleep 8
+        sub2_exec -c "SELECT pglogical.create_subscription(
+            subscription_name := 'sub2',
+            provider_dsn := 'host=publisher port=5432 dbname=postgres user=postgres password=postgres'
+        );" || echo -e "${RED}建立 subscriber-2 subscription 失敗${NC}"
+
+        # 等待初始同步完成
+        echo "等待初始資料同步..."
+        sleep 8
+
+        # 設定 read-only (subscription 建立後才啟用)
+        echo "設定 subscribers 為 read-only..."
+        sub1_exec -c "ALTER SYSTEM SET default_transaction_read_only = on;"
+        sub1_exec -c "SELECT pg_reload_conf();"
+        sub2_exec -c "ALTER SYSTEM SET default_transaction_read_only = on;"
+        sub2_exec -c "SELECT pg_reload_conf();"
+    else
+        # 等待 subscriber 就緒
+        until docker exec pg-subscriber pg_isready -U postgres &>/dev/null; do sleep 1; done
+
+        # pglogical 模式: server 啟動後才能建立 subscription
+        if [ "$TEST_DIR" = "tests-pglogical" ] || [ "$TEST_DIR" = "tests-pgl-ddl-deploy" ]; then
+            echo "建立 pglogical subscription..."
+            sleep 3
+            sub_exec -c "SELECT pglogical.create_subscription(
+                subscription_name := 'my_sub',
+                provider_dsn := 'host=publisher port=5432 dbname=postgres user=postgres password=postgres'
+            );" || echo -e "${RED}建立 subscription 失敗${NC}"
+        fi
+
+        # 等待初始同步完成
+        echo "等待初始資料同步..."
+        sleep 8
+    fi
 
     echo -e "${GREEN}環境就緒${NC}"
     echo ""
@@ -123,6 +225,11 @@ run_test() {
 
     echo "  === 初始同步確認 ==="
     check_subscriber_data "$check_table"
+
+    # multi-sub 模式: 驗證 read-only
+    if [ "$MULTI_SUB" = true ]; then
+        check_read_only
+    fi
 
     echo ""
     echo -e "  ${YELLOW}執行 DDL...${NC}"

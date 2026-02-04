@@ -1,0 +1,101 @@
+services:
+  publisher:
+    build:
+      context: .
+      dockerfile: Dockerfile.pgl-ddl-deploy
+    container_name: pg-publisher
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - shared_preload_libraries=pglogical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_worker_processes=10
+    ports:
+      - "5433:5432"
+    volumes:
+      - publisher-data:/var/lib/postgresql/data
+      - ./init/pgl-ddl-deploy-publisher-init.sql:/docker-entrypoint-initdb.d/01-init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
+  subscriber-1:
+    build:
+      context: .
+      dockerfile: Dockerfile.pgl-ddl-deploy
+    container_name: pg-subscriber-1
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - shared_preload_libraries=pglogical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_worker_processes=10
+    ports:
+      - "5434:5432"
+    volumes:
+      - subscriber1-data:/var/lib/postgresql/data
+      - ./init/pgl-ddl-deploy-subscriber1-init.sql:/docker-entrypoint-initdb.d/01-init.sql
+    depends_on:
+      publisher:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
+  subscriber-2:
+    build:
+      context: .
+      dockerfile: Dockerfile.pgl-ddl-deploy
+    container_name: pg-subscriber-2
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - shared_preload_libraries=pglogical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_worker_processes=10
+    ports:
+      - "5435:5432"
+    volumes:
+      - subscriber2-data:/var/lib/postgresql/data
+      - ./init/pgl-ddl-deploy-subscriber2-init.sql:/docker-entrypoint-initdb.d/01-init.sql
+    depends_on:
+      publisher:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  publisher-data:
+  subscriber1-data:
+  subscriber2-data:
