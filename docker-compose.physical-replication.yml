@@ -11,15 +11,11 @@ services:
       - -c
       - max_wal_senders=10
       - -c
-      - synchronous_standby_names='standby1'
-      - -c
-      - synchronous_commit=remote_apply
-      - -c
       - hot_standby=on
     ports:
       - "5433:5432"
     volumes:
-      - primary-data:/var/lib/postgresql/data
+      - primary-data:/var/lib/postgresql
       - ./init/physical-primary-init.sql:/docker-entrypoint-initdb.d/01-init.sql
       - ./init/physical-primary-pg-hba.sh:/docker-entrypoint-initdb.d/02-pg-hba.sh
     healthcheck:
@@ -33,12 +29,11 @@ services:
     container_name: pg-standby
     environment:
       POSTGRES_PASSWORD: postgres
-      PGDATA: /var/lib/postgresql/data
     user: postgres
     ports:
       - "5434:5432"
     volumes:
-      - standby-data:/var/lib/postgresql/data
+      - standby-data:/var/lib/postgresql
       - ./init/physical-standby-setup.sh:/standby-setup.sh
     entrypoint: ["/bin/bash", "/standby-setup.sh"]
     depends_on:

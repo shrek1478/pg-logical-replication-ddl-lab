@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-PGDATA="/var/lib/postgresql/data"
+PGDATA="/var/lib/postgresql/18/docker"
 
 if [ -s "$PGDATA/PG_VERSION" ]; then
     echo "Standby data directory already exists, starting..."

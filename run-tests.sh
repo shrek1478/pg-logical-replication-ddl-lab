@@ -214,7 +214,18 @@ reset_environment() {
         until docker exec pg-standby pg_isready -U postgres &>/dev/null; do sleep 1; done
         # 等待 streaming replication 建立
         echo "等待 streaming replication 建立..."
-        sleep 5
+        for i in $(seq 1 30); do
+            if pub_exec -c "SELECT 1 FROM pg_stat_replication WHERE application_name = 'standby1';" | grep -q "1"; then
+                break
+            fi
+            sleep 1
+        done
+        # 啟用 synchronous replication（不能在啟動參數設定，否則 initdb 階段會 deadlock）
+        echo "啟用 synchronous replication..."
+        pub_exec -c "ALTER SYSTEM SET synchronous_standby_names = 'standby1';"
+        pub_exec -c "ALTER SYSTEM SET synchronous_commit = 'remote_apply';"
+        pub_exec -c "SELECT pg_reload_conf();"
+        sleep 2
         echo "  === Streaming Replication 狀態 ==="
         pub_exec -c "SELECT application_name, state, sync_state FROM pg_stat_replication;" || true
     else
@@ -352,7 +363,7 @@ run_sequence_test() {
         echo ""
         if [ "$PHYSICAL_MODE" = true ]; then
             echo -e "  ${YELLOW}Promote Standby 為獨立 Primary...${NC}"
-            docker exec pg-standby pg_ctl promote -D /var/lib/postgresql/data
+            docker exec pg-standby pg_ctl promote -D /var/lib/postgresql/18/docker
             sleep 3
             echo ""
             echo "  === Promote 後 Standby recovery 狀態 ==="
