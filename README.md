@@ -4,8 +4,9 @@
 
 ## 實驗環境
 
-- Docker Compose，兩個 PostgreSQL instance（publisher + subscriber）
+- Docker Compose，PostgreSQL instance（publisher + subscriber(s)）
 - 8 種 DDL 場景，每個測試前自動重建環境確保乾淨狀態
+- 支援單一 subscriber 及多 subscriber（1 pub + 2 read-only subs）拓撲
 
 ## 三種測試模式
 
@@ -38,6 +39,18 @@
 
 > 注意：pgl_ddl_deploy 目前最高支援 PG 17，因此此模式使用 PG 17。
 
+### 4. pgl_ddl_deploy 多 Subscriber（1 Publisher + 2 Read-Only Subscribers, PG 17）
+
+```bash
+./run-tests.sh --pgl-ddl-deploy-multi      # 全部測試
+./run-tests.sh --pgl-ddl-deploy-multi 1    # 單一測試
+```
+
+與模式 3 相同的 pgl_ddl_deploy 自動攔截，但使用 1 publisher + 2 subscriber 拓撲。
+兩個 subscriber 設定為 `default_transaction_read_only = on`，驗證：
+- DDL/DML 同時同步到兩個 subscriber
+- Subscriber 拒絕直接寫入操作
+
 ## 測試場景
 
 | # | DDL 操作 | 說明 |
@@ -53,16 +66,16 @@
 
 ## 實驗結果
 
-| # | DDL | 原生 LR | pglogical 手動 | pgl_ddl_deploy 自動 |
-|---|-----|---------|---------------|-------------------|
-| 01 | ADD COLUMN | **中斷** | 成功 | 成功 |
-| 02 | DROP COLUMN | 正常 | 成功 | 成功 |
-| 03 | ALTER COLUMN TYPE | **中斷** | 成功 | 成功 |
-| 04 | CREATE INDEX | 正常 | 成功 | 成功* |
-| 05 | CREATE TABLE | **中斷** | 成功 | 成功 |
-| 06 | DROP TABLE | 不中斷但失效 | 成功 | 成功 |
-| 07 | RENAME COLUMN | **中斷** | 成功 | 成功 |
-| 08 | RENAME TABLE | **中斷** | 成功 | 成功 |
+| # | DDL | 原生 LR | pglogical 手動 | pgl_ddl_deploy 自動 | pgl_ddl_deploy 多 Sub |
+|---|-----|---------|---------------|-------------------|-----------------------|
+| 01 | ADD COLUMN | **中斷** | 成功 | 成功 | 成功 |
+| 02 | DROP COLUMN | 正常 | 成功 | 成功 | 成功 |
+| 03 | ALTER COLUMN TYPE | **中斷** | 成功 | 成功 | 成功 |
+| 04 | CREATE INDEX | 正常 | 成功 | 成功* | 成功* |
+| 05 | CREATE TABLE | **中斷** | 成功 | 成功 | 成功 |
+| 06 | DROP TABLE | 不中斷但失效 | 成功 | 成功 | 成功 |
+| 07 | RENAME COLUMN | **中斷** | 成功 | 成功 | 成功 |
+| 08 | RENAME TABLE | **中斷** | 成功 | 成功 | 成功 |
 
 \* pgl_ddl_deploy 預設的 `create_tags` 不含 `CREATE INDEX`，需在 `set_configs` 中手動加入。
 
@@ -88,6 +101,14 @@
 - 需要注意 `create_tags` / `drop_tags` 的設定，預設不含所有 DDL 類型
 - 目前最高支援 PG 17，尚無 PG 18 套件
 
+### 多 Subscriber 拓撲的特性
+
+- 8/8 場景全部通過，DDL 和 DML 同時同步到兩個 subscriber
+- Subscriber 透過 `default_transaction_read_only = on` 設為唯讀
+- pglogical replication worker 以 superuser 身分執行，不受 read-only 限制，可正常接收同步
+- 一般連線嘗試 INSERT/UPDATE/DELETE 會收到 `cannot execute ... in a read-only transaction` 錯誤
+- 每個 subscriber 各自持有獨立的 replication slot（`pgl_postgres_provider_sub1`、`pgl_postgres_provider_sub2`）
+
 ## 專案結構
 
 ```
@@ -95,12 +116,15 @@
 ├── Dockerfile                              # PG 18 + pglogical
 ├── Dockerfile.pgl-ddl-deploy               # PG 17 + pglogical + pgl_ddl_deploy
 ├── docker-compose.yml                      # 原生 LR / pglogical 環境
-├── docker-compose.pgl-ddl-deploy.yml       # pgl_ddl_deploy 環境
+├── docker-compose.pgl-ddl-deploy.yml       # pgl_ddl_deploy 環境 (1 pub + 1 sub)
+├── docker-compose.pgl-ddl-deploy-multi.yml # pgl_ddl_deploy 環境 (1 pub + 2 read-only subs)
 ├── init/
 │   ├── publisher-init.sql                  # pglogical publisher 初始化
 │   ├── subscriber-init.sql                 # pglogical subscriber 初始化
 │   ├── pgl-ddl-deploy-publisher-init.sql   # pgl_ddl_deploy publisher 初始化
-│   └── pgl-ddl-deploy-subscriber-init.sql  # pgl_ddl_deploy subscriber 初始化
+│   ├── pgl-ddl-deploy-subscriber-init.sql  # pgl_ddl_deploy subscriber 初始化 (單一)
+│   ├── pgl-ddl-deploy-subscriber1-init.sql # pgl_ddl_deploy subscriber-1 初始化 (多 sub)
+│   └── pgl-ddl-deploy-subscriber2-init.sql # pgl_ddl_deploy subscriber-2 初始化 (多 sub)
 ├── run-tests.sh                            # 測試執行腳本
 ├── tests/                                  # 原生 LR 測試（裸 DDL）
 ├── tests-pglogical/                        # pglogical 測試（replicate_ddl_command）
