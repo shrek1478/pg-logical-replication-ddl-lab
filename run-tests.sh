@@ -4,10 +4,8 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$PROJECT_DIR"
 
-PUB_CONN="psql -h localhost -p 5433 -U postgres -d postgres"
-SUB_CONN="psql -h localhost -p 5434 -U postgres -d postgres"
-
-export PGPASSWORD=postgres
+PUB="docker exec pg-publisher psql -U postgres -d postgres"
+SUB="docker exec pg-subscriber psql -U postgres -d postgres"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -19,33 +17,41 @@ wait_for_replication() {
     sleep 5
 }
 
+pub_exec() {
+    docker exec pg-publisher psql -U postgres -d postgres "$@" 2>&1
+}
+
+sub_exec() {
+    docker exec pg-subscriber psql -U postgres -d postgres "$@" 2>&1
+}
+
 check_subscriber_status() {
     echo ""
     echo "  === Subscriber 端 subscription 狀態 ==="
-    $SUB_CONN -c "SELECT subname, subenabled, subslotname FROM pg_subscription;" 2>&1 || true
+    sub_exec -c "SELECT subname, subenabled, subslotname FROM pg_subscription;" || true
     echo ""
     echo "  === Subscriber 端 replication 狀態 ==="
-    $SUB_CONN -c "SELECT subname, pid, received_lsn, latest_end_lsn, last_msg_send_time FROM pg_stat_subscription;" 2>&1 || true
+    sub_exec -c "SELECT subname, pid, received_lsn, latest_end_lsn, last_msg_send_time FROM pg_stat_subscription;" || true
 }
 
 check_subscriber_data() {
     local table=$1
     echo ""
     echo "  === Subscriber 端 ${table} 資料 ==="
-    $SUB_CONN -c "SELECT * FROM ${table};" 2>&1 || echo "  [ERROR] 無法查詢 ${table}"
+    sub_exec -c "SELECT * FROM ${table};" || echo "  [ERROR] 無法查詢 ${table}"
     echo ""
     echo "  === Publisher 端 ${table} 資料 ==="
-    $PUB_CONN -c "SELECT * FROM ${table};" 2>&1 || echo "  [ERROR] 無法查詢 ${table}"
+    pub_exec -c "SELECT * FROM ${table};" || echo "  [ERROR] 無法查詢 ${table}"
 }
 
 check_subscriber_schema() {
     local table=$1
     echo ""
     echo "  === Subscriber 端 ${table} schema ==="
-    $SUB_CONN -c "\d ${table}" 2>&1 || echo "  [ERROR] 表 ${table} 不存在"
+    sub_exec -c "\d ${table}" || echo "  [ERROR] 表 ${table} 不存在"
     echo ""
     echo "  === Publisher 端 ${table} schema ==="
-    $PUB_CONN -c "\d ${table}" 2>&1 || echo "  [ERROR] 表 ${table} 不存在"
+    pub_exec -c "\d ${table}" || echo "  [ERROR] 表 ${table} 不存在"
 }
 
 check_subscriber_logs() {
@@ -59,12 +65,11 @@ reset_environment() {
     docker compose down -v 2>/dev/null || true
     docker compose up -d
     echo "等待資料庫啟動..."
-    sleep 3
 
     # 等待 publisher 就緒
-    until $PUB_CONN -c "SELECT 1;" &>/dev/null; do sleep 1; done
+    until docker exec pg-publisher pg_isready -U postgres &>/dev/null; do sleep 1; done
     # 等待 subscriber 就緒
-    until $SUB_CONN -c "SELECT 1;" &>/dev/null; do sleep 1; done
+    until docker exec pg-subscriber pg_isready -U postgres &>/dev/null; do sleep 1; done
 
     # 等待初始同步完成
     echo "等待初始資料同步..."
@@ -92,7 +97,9 @@ run_test() {
 
     echo ""
     echo -e "  ${YELLOW}執行 DDL...${NC}"
-    $PUB_CONN -f "tests/${test_file}" 2>&1 || echo -e "  ${RED}[DDL 執行有錯誤]${NC}"
+    # 將測試 SQL 複製到 publisher 容器內再執行
+    docker cp "tests/${test_file}" pg-publisher:/tmp/test.sql
+    pub_exec -f /tmp/test.sql || echo -e "  ${RED}[DDL 執行有錯誤]${NC}"
 
     wait_for_replication
 
