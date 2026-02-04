@@ -1,0 +1,67 @@
+services:
+  publisher:
+    build:
+      context: .
+      dockerfile: Dockerfile.pgl-ddl-deploy
+    container_name: pg-publisher
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - shared_preload_libraries=pglogical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_worker_processes=10
+    ports:
+      - "5433:5432"
+    volumes:
+      - publisher-data:/var/lib/postgresql/data
+      - ./init/pgl-ddl-deploy-publisher-init.sql:/docker-entrypoint-initdb.d/01-init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
+  subscriber:
+    build:
+      context: .
+      dockerfile: Dockerfile.pgl-ddl-deploy
+    container_name: pg-subscriber
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - shared_preload_libraries=pglogical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_worker_processes=10
+    ports:
+      - "5434:5432"
+    volumes:
+      - subscriber-data:/var/lib/postgresql/data
+      - ./init/pgl-ddl-deploy-subscriber-init.sql:/docker-entrypoint-initdb.d/01-init.sql
+    depends_on:
+      publisher:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  publisher-data:
+  subscriber-data:

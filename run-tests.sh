@@ -12,11 +12,17 @@ NC='\033[0m'
 # 預設使用原生 logical replication 的測試
 TEST_DIR="tests"
 TEST_LABEL="原生 Logical Replication"
+COMPOSE_FILE="docker-compose.yml"
 
-# 如果第一個參數是 --pglogical，切換到 pglogical 測試
+# 模式切換
 if [ "${1:-}" = "--pglogical" ]; then
     TEST_DIR="tests-pglogical"
     TEST_LABEL="pglogical (replicate_ddl_command)"
+    shift
+elif [ "${1:-}" = "--pgl-ddl-deploy" ]; then
+    TEST_DIR="tests-pgl-ddl-deploy"
+    TEST_LABEL="pgl_ddl_deploy (自動 DDL replication, PG 17)"
+    COMPOSE_FILE="docker-compose.pgl-ddl-deploy.yml"
     shift
 fi
 
@@ -35,7 +41,7 @@ sub_exec() {
 
 check_subscriber_status() {
     echo ""
-    if [ "$TEST_DIR" = "tests-pglogical" ]; then
+    if [ "$TEST_DIR" = "tests-pglogical" ] || [ "$TEST_DIR" = "tests-pgl-ddl-deploy" ]; then
         echo "  === Subscriber 端 pglogical subscription 狀態 ==="
         sub_exec -c "SELECT subscription_name, status, slot_name FROM pglogical.show_subscription_status();" || true
     else
@@ -75,8 +81,8 @@ check_subscriber_logs() {
 
 reset_environment() {
     echo -e "${YELLOW}重建環境...${NC}"
-    docker compose down -v 2>/dev/null || true
-    docker compose up -d --build 2>&1
+    docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+    docker compose -f "$COMPOSE_FILE" up -d --build 2>&1
     echo "等待資料庫啟動..."
 
     # 等待 publisher 就緒
@@ -85,7 +91,7 @@ reset_environment() {
     until docker exec pg-subscriber pg_isready -U postgres &>/dev/null; do sleep 1; done
 
     # pglogical 模式: server 啟動後才能建立 subscription
-    if [ "$TEST_DIR" = "tests-pglogical" ]; then
+    if [ "$TEST_DIR" = "tests-pglogical" ] || [ "$TEST_DIR" = "tests-pgl-ddl-deploy" ]; then
         echo "建立 pglogical subscription..."
         sleep 3
         sub_exec -c "SELECT pglogical.create_subscription(
@@ -177,4 +183,4 @@ echo "=========================================="
 # 清理
 echo ""
 echo "清理環境..."
-docker compose down -v
+docker compose -f "$COMPOSE_FILE" down -v
