@@ -41,7 +41,7 @@ Physical replication 天生不存在 DDL 同步問題。本實驗涵蓋 **logica
 - 14 種測試場景（8 種 DDL + 5 種 Sequence + 1 種 Synchronous Commit）+ 6 種 Hybrid PR+LR 測試，每個測試前自動重建環境確保乾淨狀態
 - 支援單一 subscriber、多 subscriber（1 pub + 2 read-only subs）、physical replication（1 primary + 1 standby）及 hybrid PR+LR（1 primary + 1 standby + 1 subscriber）拓撲
 
-## 五種測試模式
+## 六種測試模式
 
 ### 1. 原生 Logical Replication（PG 18）
 
