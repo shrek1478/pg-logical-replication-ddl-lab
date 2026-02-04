@@ -24,7 +24,8 @@ Physical replication 天生不存在 DDL 同步問題。本實驗聚焦於 **log
 ┌─────────────────────────────┐
 │  pgl_ddl_deploy             │  ← 自動化層（event trigger 攔截 DDL）
 ├─────────────────────────────┤
-│  pglogical                  │  ← 傳輸層（replicate_ddl_command 送 DDL）
+│  pglogical                  │  ← 傳輸層（replicate_ddl_command 送 DDL
+│                             │           + synchronize_sequence 同步 sequence 值）
 ├─────────────────────────────┤
 │  PostgreSQL Logical Repl.   │  ← 基礎層（WAL 解碼、DML 同步）
 └─────────────────────────────┘
@@ -37,7 +38,7 @@ Physical replication 天生不存在 DDL 同步問題。本實驗聚焦於 **log
 ## 實驗環境
 
 - Docker Compose，PostgreSQL instance（publisher + subscriber(s)）
-- 8 種 DDL 場景，每個測試前自動重建環境確保乾淨狀態
+- 13 種測試場景（8 種 DDL + 5 種 Sequence），每個測試前自動重建環境確保乾淨狀態
 - 支援單一 subscriber 及多 subscriber（1 pub + 2 read-only subs）拓撲
 
 ## 四種測試模式
@@ -85,6 +86,8 @@ Physical replication 天生不存在 DDL 同步問題。本實驗聚焦於 **log
 
 ## 測試場景
 
+### DDL 同步測試（01-08）
+
 | # | DDL 操作 | 說明 |
 |---|---------|------|
 | 01 | `ALTER TABLE ADD COLUMN` | 新增欄位 |
@@ -96,7 +99,19 @@ Physical replication 天生不存在 DDL 同步問題。本實驗聚焦於 **log
 | 07 | `ALTER TABLE RENAME COLUMN` | 重新命名欄位 |
 | 08 | `ALTER TABLE RENAME TO` | 重新命名表 |
 
+### Sequence 同步測試（09-13）
+
+| # | 測試 | 說明 |
+|---|------|------|
+| 09 | SERIAL sequence 值同步 | INSERT 多筆資料後，檢查 subscriber 的 sequence 值是否跟上 |
+| 10 | CREATE SEQUENCE | 建立獨立 sequence，驗證 DDL 是否同步 |
+| 11 | ALTER SEQUENCE | 修改 sequence 屬性（INCREMENT、RESTART），驗證 DDL 是否同步 |
+| 12 | DROP SEQUENCE | 刪除 sequence，驗證 DDL 是否同步 |
+| 13 | nextval 衝突測試 | 在 subscriber 嘗試 INSERT（使用 DEFAULT id），驗證是否產生衝突 |
+
 ## 實驗結果
+
+### DDL 同步（01-08）
 
 | # | DDL | 原生 LR | pglogical 手動 | pgl_ddl_deploy 自動 | pgl_ddl_deploy 多 Sub |
 |---|-----|---------|---------------|-------------------|-----------------------|
@@ -110,6 +125,16 @@ Physical replication 天生不存在 DDL 同步問題。本實驗聚焦於 **log
 | 08 | RENAME TABLE | **中斷** | 成功 | 成功 | 成功 |
 
 \* pgl_ddl_deploy 預設的 `create_tags` 不含 `CREATE INDEX`，需在 `set_configs` 中手動加入。
+
+### Sequence 同步（09-13）
+
+| # | 測試 | pgl_ddl_deploy（無值同步） | pgl_ddl_deploy + synchronize_sequence |
+|---|------|--------------------------|---------------------------------------|
+| 09 | Sequence 值同步 | **不同步**（Pub=8, Sub=1） | 同步（Pub=8, Sub=1008） |
+| 10 | CREATE SEQUENCE | 成功 | 成功 |
+| 11 | ALTER SEQUENCE | 成功 | 成功 |
+| 12 | DROP SEQUENCE | 成功 | 成功 |
+| 13 | nextval 衝突 | **衝突**（`duplicate key id=1`） | 不衝突（Sub INSERT 取得 id=1009） |
 
 ### 原生 Logical Replication 的問題
 
@@ -143,6 +168,66 @@ Physical replication 天生不存在 DDL 同步問題。本實驗聚焦於 **log
 - 一般連線嘗試 INSERT/UPDATE/DELETE 會收到 `cannot execute ... in a read-only transaction` 錯誤
 - 每個 subscriber 各自持有獨立的 replication slot（`pgl_postgres_provider_sub1`、`pgl_postgres_provider_sub2`）
 
+### Sequence 同步問題與解法
+
+#### 問題本質
+
+PostgreSQL logical replication 傳輸的是 **row-level changes**（透過 WAL logical decoding），不是 SQL 語句。當 publisher 執行 INSERT 時：
+
+1. `nextval('products_id_seq')` 在 publisher 端被呼叫，回傳 `4`
+2. Replication stream 傳送的是展開後的資料列：`INSERT → id=4, name='Papaya', price=7.00`
+3. Subscriber 的 replication worker **直接寫入** `id=4`，完全不經過 `nextval()`
+
+結果：subscriber 的 `products_id_seq` 永遠停留在初始值 `1`，即使資料已經複製到 `id=8`。
+
+#### Failover 時的衝突
+
+當 publisher 掛掉，應用程式切換到 subscriber 寫入：
+
+```sql
+-- subscriber 上執行
+INSERT INTO products (name, price) VALUES ('NewProduct', 5.00);
+-- nextval('products_id_seq') 回傳 1（sequence 從未被使用）
+-- 但 id=1 已存在 → ERROR: duplicate key value violates unique constraint "products_pkey"
+```
+
+#### pgl_ddl_deploy 的覆蓋範圍
+
+pgl_ddl_deploy 的 `create_tags` 包含 `CREATE SEQUENCE` / `ALTER SEQUENCE`，`drop_tags` 包含 `DROP SEQUENCE`，因此 **sequence 的 DDL（結構）可以自動同步**。但 pgl_ddl_deploy 不處理 sequence 的**值同步**。
+
+#### 完整解法：pgl_ddl_deploy + pglogical synchronize_sequence
+
+由於 pgl_ddl_deploy 建構在 pglogical 之上，兩者共存於同一環境，可以組合使用：
+
+| 功能 | 負責元件 | 方式 |
+|------|---------|------|
+| Sequence DDL 同步 | pgl_ddl_deploy | event trigger 自動攔截 |
+| Sequence **值**同步 | pglogical | `replication_set_add_sequence()` + `synchronize_sequence()` |
+
+```sql
+-- 在 publisher 端執行：將 sequence 加入 replication set
+SELECT pglogical.replication_set_add_sequence('default', 'public.products_id_seq');
+
+-- 觸發同步（subscriber 的 sequence 會推進到 publisher 當前值 + 1000）
+SELECT pglogical.synchronize_sequence('public.products_id_seq'::regclass);
+```
+
+同步後的狀態：
+
+```
+Publisher:   products_id_seq → last_value = 8
+Subscriber:  products_id_seq → last_value = 1008  （8 + 1000 buffer）
+```
+
+**注意**：~1000 的 buffer 是安全間距，確保同步到 failover 之間即使有新 INSERT 也不會衝突。資料列的 id 值不受影響（已複製的 id=1~8 不會改變），只有 subscriber 上**未來** `nextval()` 產生的新 id 會從 1008 之後開始。
+
+#### 注意事項
+
+- 函式名稱是 `synchronize_sequence`（**單數**，接受 `regclass` 參數），不是 `synchronize_sequences`
+- `replication_set_add_sequence()` 只需呼叫一次，之後 sequence 會持續留在 replication set 中
+- `synchronize_sequence()` 需要**定期呼叫**才能保持值同步（例如透過 cron job 或 pg_cron）
+- 每次同步都會在 subscriber 端增加 ~1000 的 buffer，因此 id 不會是連續的
+
 ## 專案結構
 
 ```
@@ -161,6 +246,12 @@ Physical replication 天生不存在 DDL 同步問題。本實驗聚焦於 **log
 │   └── pgl-ddl-deploy-subscriber2-init.sql # pgl_ddl_deploy subscriber-2 初始化 (多 sub)
 ├── run-tests.sh                            # 測試執行腳本
 ├── tests/                                  # 原生 LR 測試（裸 DDL）
+│   ├── 01~08-*.sql                         #   DDL 測試
+│   └── 09~13-*.sql                         #   Sequence 測試
 ├── tests-pglogical/                        # pglogical 測試（replicate_ddl_command）
+│   ├── 01~08-*.sql                         #   DDL 測試
+│   └── 09~13-*.sql                         #   Sequence 測試（含 synchronize_sequence）
 └── tests-pgl-ddl-deploy/                   # pgl_ddl_deploy 測試（裸 DDL，自動攔截）
+    ├── 01~08-*.sql                         #   DDL 測試
+    └── 09~13-*.sql                         #   Sequence 測試（含 synchronize_sequence）
 ```

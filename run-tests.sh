@@ -136,6 +136,27 @@ check_subscriber_logs() {
     fi
 }
 
+check_subscriber_sequence() {
+    local seq_name=$1
+    echo ""
+    if [ "$MULTI_SUB" = true ]; then
+        echo "  === Publisher 端 ${seq_name} sequence 狀態 ==="
+        pub_exec -c "SELECT last_value, is_called FROM ${seq_name};" || echo "  [ERROR] sequence ${seq_name} 不存在"
+        echo ""
+        echo "  === Subscriber-1 端 ${seq_name} sequence 狀態 ==="
+        sub1_exec -c "SELECT last_value, is_called FROM ${seq_name};" || echo "  [INFO] sequence ${seq_name} 不存在"
+        echo ""
+        echo "  === Subscriber-2 端 ${seq_name} sequence 狀態 ==="
+        sub2_exec -c "SELECT last_value, is_called FROM ${seq_name};" || echo "  [INFO] sequence ${seq_name} 不存在"
+    else
+        echo "  === Publisher 端 ${seq_name} sequence 狀態 ==="
+        pub_exec -c "SELECT last_value, is_called FROM ${seq_name};" || echo "  [ERROR] sequence ${seq_name} 不存在"
+        echo ""
+        echo "  === Subscriber 端 ${seq_name} sequence 狀態 ==="
+        sub_exec -c "SELECT last_value, is_called FROM ${seq_name};" || echo "  [INFO] sequence ${seq_name} 不存在"
+    fi
+}
+
 check_read_only() {
     echo ""
     echo "  === 驗證 Subscriber Read-Only 狀態 ==="
@@ -248,6 +269,125 @@ run_test() {
     echo ""
 }
 
+run_sequence_test() {
+    local test_num=$1
+    local test_file=$2
+    local test_name=$3
+    local seq_name=${4:-products_id_seq}
+    local check_nextval=${5:-false}
+
+    echo ""
+    echo "============================================"
+    echo -e "${YELLOW}測試 ${test_num}: ${test_name}${NC}"
+    echo "============================================"
+
+    reset_environment
+
+    echo "  === 初始同步確認 ==="
+    check_subscriber_data "products"
+
+    # multi-sub 模式: 驗證 read-only
+    if [ "$MULTI_SUB" = true ]; then
+        check_read_only
+    fi
+
+    echo ""
+    echo -e "  ${YELLOW}執行 SQL...${NC}"
+    docker cp "${TEST_DIR}/${test_file}" pg-publisher:/tmp/test.sql
+    pub_exec -f /tmp/test.sql || echo -e "  ${RED}[SQL 執行有錯誤]${NC}"
+
+    wait_for_replication
+
+    # 檢查 sequence 狀態
+    check_subscriber_sequence "$seq_name"
+
+    # 檢查資料
+    check_subscriber_data "products"
+
+    # 如果是 nextval 衝突測試，嘗試在 subscriber 端 INSERT
+    if [ "$check_nextval" = true ]; then
+        echo ""
+        echo -e "  ${YELLOW}在 Subscriber 端嘗試 INSERT (使用 DEFAULT id)...${NC}"
+        if [ "$MULTI_SUB" = true ]; then
+            # multi-sub 模式下需先暫時關閉 read-only
+            sub1_exec -c "SET default_transaction_read_only = off; INSERT INTO products (name, price) VALUES ('SUB_INSERT_TEST', 99.99);" 2>&1 && \
+                echo -e "  ${GREEN}[OK] Subscriber-1 INSERT 成功 (無衝突)${NC}" || \
+                echo -e "  ${RED}[CONFLICT] Subscriber-1 INSERT 失敗 (可能是 PK 衝突)${NC}"
+            sub2_exec -c "SET default_transaction_read_only = off; INSERT INTO products (name, price) VALUES ('SUB_INSERT_TEST', 99.99);" 2>&1 && \
+                echo -e "  ${GREEN}[OK] Subscriber-2 INSERT 成功 (無衝突)${NC}" || \
+                echo -e "  ${RED}[CONFLICT] Subscriber-2 INSERT 失敗 (可能是 PK 衝突)${NC}"
+        else
+            sub_exec -c "INSERT INTO products (name, price) VALUES ('SUB_INSERT_TEST', 99.99);" 2>&1 && \
+                echo -e "  ${GREEN}[OK] Subscriber INSERT 成功 (無衝突)${NC}" || \
+                echo -e "  ${RED}[CONFLICT] Subscriber INSERT 失敗 (可能是 PK 衝突)${NC}"
+        fi
+        echo ""
+        echo "  === INSERT 後 sequence 狀態 ==="
+        check_subscriber_sequence "$seq_name"
+        check_subscriber_data "products"
+    fi
+
+    check_subscriber_status
+    check_subscriber_logs
+
+    echo ""
+    echo -e "${GREEN}測試 ${test_num} 完成${NC}"
+    echo ""
+}
+
+run_sequence_ddl_test() {
+    local test_num=$1
+    local test_file=$2
+    local test_name=$3
+    local seq_name=${4:-order_number_seq}
+
+    echo ""
+    echo "============================================"
+    echo -e "${YELLOW}測試 ${test_num}: ${test_name}${NC}"
+    echo "============================================"
+
+    reset_environment
+
+    echo "  === 初始同步確認 ==="
+    check_subscriber_data "products"
+
+    echo ""
+    echo -e "  ${YELLOW}執行 DDL...${NC}"
+    docker cp "${TEST_DIR}/${test_file}" pg-publisher:/tmp/test.sql
+    pub_exec -f /tmp/test.sql || echo -e "  ${RED}[DDL 執行有錯誤]${NC}"
+
+    wait_for_replication
+
+    # 檢查 sequence 是否存在及其屬性
+    echo ""
+    echo "  === Publisher 端 sequence 檢查 ==="
+    pub_exec -c "\ds ${seq_name}" 2>&1 || echo "  [INFO] sequence ${seq_name} 不存在 (可能已被 DROP)"
+    pub_exec -c "SELECT * FROM pg_sequences WHERE sequencename = '${seq_name}';" || true
+
+    if [ "$MULTI_SUB" = true ]; then
+        echo ""
+        echo "  === Subscriber-1 端 sequence 檢查 ==="
+        sub1_exec -c "\ds ${seq_name}" 2>&1 || echo "  [INFO] sequence ${seq_name} 不存在"
+        sub1_exec -c "SELECT * FROM pg_sequences WHERE sequencename = '${seq_name}';" || true
+        echo ""
+        echo "  === Subscriber-2 端 sequence 檢查 ==="
+        sub2_exec -c "\ds ${seq_name}" 2>&1 || echo "  [INFO] sequence ${seq_name} 不存在"
+        sub2_exec -c "SELECT * FROM pg_sequences WHERE sequencename = '${seq_name}';" || true
+    else
+        echo ""
+        echo "  === Subscriber 端 sequence 檢查 ==="
+        sub_exec -c "\ds ${seq_name}" 2>&1 || echo "  [INFO] sequence ${seq_name} 不存在"
+        sub_exec -c "SELECT * FROM pg_sequences WHERE sequencename = '${seq_name}';" || true
+    fi
+
+    check_subscriber_status
+    check_subscriber_logs
+
+    echo ""
+    echo -e "${GREEN}測試 ${test_num} 完成${NC}"
+    echo ""
+}
+
 # ===== 主流程 =====
 
 echo "=========================================="
@@ -267,7 +407,12 @@ if [ "${1:-}" != "" ]; then
         6) run_test "06" "06-drop-table.sql" "DROP TABLE" ;;
         7) run_test "07" "07-rename-column.sql" "RENAME COLUMN" ;;
         8) run_test "08" "08-rename-table.sql" "RENAME TABLE" ;;
-        *) echo "未知測試編號: $1 (可用 1-8)"; exit 1 ;;
+        9) run_sequence_test "09" "09-sequence-value.sql" "SERIAL SEQUENCE 值同步" "products_id_seq" ;;
+        10) run_sequence_ddl_test "10" "10-create-sequence.sql" "CREATE SEQUENCE" "order_number_seq" ;;
+        11) run_sequence_ddl_test "11" "11-alter-sequence.sql" "ALTER SEQUENCE" "order_number_seq" ;;
+        12) run_sequence_ddl_test "12" "12-drop-sequence.sql" "DROP SEQUENCE" "order_number_seq" ;;
+        13) run_sequence_test "13" "13-nextval-conflict.sql" "nextval 衝突測試" "products_id_seq" true ;;
+        *) echo "未知測試編號: $1 (可用 1-13)"; exit 1 ;;
     esac
     exit 0
 fi
@@ -281,6 +426,11 @@ run_test "05" "05-create-table.sql" "CREATE TABLE"
 run_test "06" "06-drop-table.sql" "DROP TABLE"
 run_test "07" "07-rename-column.sql" "RENAME COLUMN"
 run_test "08" "08-rename-table.sql" "RENAME TABLE"
+run_sequence_test "09" "09-sequence-value.sql" "SERIAL SEQUENCE 值同步" "products_id_seq"
+run_sequence_ddl_test "10" "10-create-sequence.sql" "CREATE SEQUENCE" "order_number_seq"
+run_sequence_ddl_test "11" "11-alter-sequence.sql" "ALTER SEQUENCE" "order_number_seq"
+run_sequence_ddl_test "12" "12-drop-sequence.sql" "DROP SEQUENCE" "order_number_seq"
+run_sequence_test "13" "13-nextval-conflict.sql" "nextval 衝突測試" "products_id_seq" true
 
 echo ""
 echo "=========================================="
