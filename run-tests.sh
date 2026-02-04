@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$PROJECT_DIR"
+
+PUB_CONN="psql -h localhost -p 5433 -U postgres -d postgres"
+SUB_CONN="psql -h localhost -p 5434 -U postgres -d postgres"
+
+export PGPASSWORD=postgres
+
+GREEN='\033[0;32m'
+RED='\033[0;31m'
+YELLOW='\033[1;33m'
+NC='\033[0m'
+
+wait_for_replication() {
+    echo "  等待 replication 同步 (5 秒)..."
+    sleep 5
+}
+
+check_subscriber_status() {
+    echo ""
+    echo "  === Subscriber 端 subscription 狀態 ==="
+    $SUB_CONN -c "SELECT subname, subenabled, subslotname FROM pg_subscription;" 2>&1 || true
+    echo ""
+    echo "  === Subscriber 端 replication 狀態 ==="
+    $SUB_CONN -c "SELECT subname, pid, received_lsn, latest_end_lsn, last_msg_send_time FROM pg_stat_subscription;" 2>&1 || true
+}
+
+check_subscriber_data() {
+    local table=$1
+    echo ""
+    echo "  === Subscriber 端 ${table} 資料 ==="
+    $SUB_CONN -c "SELECT * FROM ${table};" 2>&1 || echo "  [ERROR] 無法查詢 ${table}"
+    echo ""
+    echo "  === Publisher 端 ${table} 資料 ==="
+    $PUB_CONN -c "SELECT * FROM ${table};" 2>&1 || echo "  [ERROR] 無法查詢 ${table}"
+}
+
+check_subscriber_schema() {
+    local table=$1
+    echo ""
+    echo "  === Subscriber 端 ${table} schema ==="
+    $SUB_CONN -c "\d ${table}" 2>&1 || echo "  [ERROR] 表 ${table} 不存在"
+    echo ""
+    echo "  === Publisher 端 ${table} schema ==="
+    $PUB_CONN -c "\d ${table}" 2>&1 || echo "  [ERROR] 表 ${table} 不存在"
+}
+
+check_subscriber_logs() {
+    echo ""
+    echo "  === Subscriber container 最近 log ==="
+    docker logs pg-subscriber --tail 20 2>&1 | grep -i -E "error|conflict|mismatch|cannot|fail" || echo "  [OK] 無錯誤日誌"
+}
+
+reset_environment() {
+    echo -e "${YELLOW}重建環境...${NC}"
+    docker compose down -v 2>/dev/null || true
+    docker compose up -d
+    echo "等待資料庫啟動..."
+    sleep 3
+
+    # 等待 publisher 就緒
+    until $PUB_CONN -c "SELECT 1;" &>/dev/null; do sleep 1; done
+    # 等待 subscriber 就緒
+    until $SUB_CONN -c "SELECT 1;" &>/dev/null; do sleep 1; done
+
+    # 等待初始同步完成
+    echo "等待初始資料同步..."
+    sleep 5
+
+    echo -e "${GREEN}環境就緒${NC}"
+    echo ""
+}
+
+run_test() {
+    local test_num=$1
+    local test_file=$2
+    local test_name=$3
+    local check_table=${4:-products}
+
+    echo ""
+    echo "============================================"
+    echo -e "${YELLOW}測試 ${test_num}: ${test_name}${NC}"
+    echo "============================================"
+
+    reset_environment
+
+    echo "  === 初始同步確認 ==="
+    check_subscriber_data "$check_table"
+
+    echo ""
+    echo -e "  ${YELLOW}執行 DDL...${NC}"
+    $PUB_CONN -f "tests/${test_file}" 2>&1 || echo -e "  ${RED}[DDL 執行有錯誤]${NC}"
+
+    wait_for_replication
+
+    check_subscriber_schema "$check_table"
+    check_subscriber_data "$check_table"
+    check_subscriber_status
+    check_subscriber_logs
+
+    echo ""
+    echo -e "${GREEN}測試 ${test_num} 完成${NC}"
+    echo ""
+}
+
+# ===== 主流程 =====
+
+echo "=========================================="
+echo " PostgreSQL Logical Replication DDL 實驗"
+echo "=========================================="
+echo ""
+
+# 如果指定了測試編號，只跑該測試
+if [ "${1:-}" != "" ]; then
+    case $1 in
+        1) run_test "01" "01-add-column.sql" "ADD COLUMN" ;;
+        2) run_test "02" "02-drop-column.sql" "DROP COLUMN" ;;
+        3) run_test "03" "03-alter-column-type.sql" "ALTER COLUMN TYPE" ;;
+        4) run_test "04" "04-add-index.sql" "CREATE INDEX" ;;
+        5) run_test "05" "05-create-table.sql" "CREATE TABLE" ;;
+        6) run_test "06" "06-drop-table.sql" "DROP TABLE" ;;
+        7) run_test "07" "07-rename-column.sql" "RENAME COLUMN" ;;
+        8) run_test "08" "08-rename-table.sql" "RENAME TABLE" ;;
+        *) echo "未知測試編號: $1 (可用 1-8)"; exit 1 ;;
+    esac
+    exit 0
+fi
+
+# 跑全部測試
+run_test "01" "01-add-column.sql" "ADD COLUMN"
+run_test "02" "02-drop-column.sql" "DROP COLUMN"
+run_test "03" "03-alter-column-type.sql" "ALTER COLUMN TYPE"
+run_test "04" "04-add-index.sql" "CREATE INDEX"
+run_test "05" "05-create-table.sql" "CREATE TABLE"
+run_test "06" "06-drop-table.sql" "DROP TABLE"
+run_test "07" "07-rename-column.sql" "RENAME COLUMN"
+run_test "08" "08-rename-table.sql" "RENAME TABLE"
+
+echo ""
+echo "=========================================="
+echo -e "${GREEN} 所有測試完成${NC}"
+echo "=========================================="
+
+# 清理
+echo ""
+echo "清理環境..."
+docker compose down -v

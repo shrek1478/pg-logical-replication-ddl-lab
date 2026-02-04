@@ -1,0 +1,47 @@
+services:
+  publisher:
+    image: postgres:18
+    container_name: pg-publisher
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+    ports:
+      - "5433:5432"
+    volumes:
+      - publisher-data:/var/lib/postgresql/data
+      - ./init/publisher-init.sql:/docker-entrypoint-initdb.d/01-init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
+  subscriber:
+    image: postgres:18
+    container_name: pg-subscriber
+    environment:
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5434:5432"
+    volumes:
+      - subscriber-data:/var/lib/postgresql/data
+      - ./init/subscriber-init.sql:/docker-entrypoint-initdb.d/01-init.sql
+    depends_on:
+      publisher:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  publisher-data:
+  subscriber-data:
