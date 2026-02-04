@@ -1,6 +1,6 @@
-# PostgreSQL Logical Replication DDL 實驗
+# PostgreSQL Replication DDL 實驗
 
-驗證 PostgreSQL logical replication 不支援 DDL 同步的問題，並測試兩種解決方案。
+驗證 PostgreSQL logical replication 不支援 DDL 同步的問題，測試多種解決方案，並與 physical replication 對照驗證。
 
 ## 背景知識
 
@@ -16,7 +16,7 @@ PostgreSQL 預設**不開啟任何 replication**，是單機模式。要使用 r
 | 設定方式 | `wal_level=replica` + `pg_basebackup` | `wal_level=logical` + `PUBLICATION` / `SUBSCRIPTION` |
 | 典型用途 | HA / 災備 | 跨版本遷移、部分表同步、多資料中心 |
 
-Physical replication 天生不存在 DDL 同步問題。本實驗聚焦於 **logical replication 的 DDL 同步限制及解決方案**。
+Physical replication 天生不存在 DDL 同步問題。本實驗涵蓋 **logical replication 的 DDL 同步限制及解決方案**，並以 **physical replication 作為對照組**驗證。
 
 ### 解決方案的層級關係
 
@@ -37,11 +37,11 @@ Physical replication 天生不存在 DDL 同步問題。本實驗聚焦於 **log
 
 ## 實驗環境
 
-- Docker Compose，PostgreSQL instance（publisher + subscriber(s)）
-- 13 種測試場景（8 種 DDL + 5 種 Sequence），每個測試前自動重建環境確保乾淨狀態
-- 支援單一 subscriber 及多 subscriber（1 pub + 2 read-only subs）拓撲
+- Docker Compose，PostgreSQL instance（publisher + subscriber(s) / primary + standby）
+- 14 種測試場景（8 種 DDL + 5 種 Sequence + 1 種 Synchronous Commit），每個測試前自動重建環境確保乾淨狀態
+- 支援單一 subscriber、多 subscriber（1 pub + 2 read-only subs）及 physical replication（1 primary + 1 standby）拓撲
 
-## 四種測試模式
+## 五種測試模式
 
 ### 1. 原生 Logical Replication（PG 18）
 
@@ -84,6 +84,15 @@ Physical replication 天生不存在 DDL 同步問題。本實驗聚焦於 **log
 - DDL/DML 同時同步到兩個 subscriber
 - Subscriber 拒絕直接寫入操作
 
+### 5. Physical Replication（PG 18）
+
+```bash
+./run-tests.sh --physical      # 全部測試
+./run-tests.sh --physical 1    # 單一測試
+```
+
+使用 PG 18 原生 streaming replication（Primary + Hot Standby），驗證 physical replication 天然同步 DDL 和 sequence。包含 `synchronous_commit = remote_apply` 驗證（RPO = 0）及 `pg_ctl promote` failover 測試。
+
 ## 測試場景
 
 ### DDL 同步測試（01-08）
@@ -109,32 +118,38 @@ Physical replication 天生不存在 DDL 同步問題。本實驗聚焦於 **log
 | 12 | DROP SEQUENCE | 刪除 sequence，驗證 DDL 是否同步 |
 | 13 | nextval 衝突測試 | 在 subscriber 嘗試 INSERT（使用 DEFAULT id），驗證是否產生衝突 |
 
+### Synchronous Commit 測試（14，僅 Physical Replication）
+
+| # | 測試 | 說明 |
+|---|------|------|
+| 14 | Synchronous Commit | `synchronous_commit = remote_apply`，驗證 primary 寫入後 standby 立即可讀（RPO = 0） |
+
 ## 實驗結果
 
 ### DDL 同步（01-08）
 
-| # | DDL | 原生 LR | pglogical 手動 | pgl_ddl_deploy 自動 | pgl_ddl_deploy 多 Sub |
-|---|-----|---------|---------------|-------------------|-----------------------|
-| 01 | ADD COLUMN | **中斷** | 成功 | 成功 | 成功 |
-| 02 | DROP COLUMN | 正常 | 成功 | 成功 | 成功 |
-| 03 | ALTER COLUMN TYPE | **中斷** | 成功 | 成功 | 成功 |
-| 04 | CREATE INDEX | 正常 | 成功 | 成功* | 成功* |
-| 05 | CREATE TABLE | **中斷** | 成功 | 成功 | 成功 |
-| 06 | DROP TABLE | 不中斷但失效 | 成功 | 成功 | 成功 |
-| 07 | RENAME COLUMN | **中斷** | 成功 | 成功 | 成功 |
-| 08 | RENAME TABLE | **中斷** | 成功 | 成功 | 成功 |
+| # | DDL | 原生 LR | pglogical 手動 | pgl_ddl_deploy 自動 | pgl_ddl_deploy 多 Sub | Physical Repl. |
+|---|-----|---------|---------------|-------------------|-----------------------|----------------|
+| 01 | ADD COLUMN | **中斷** | 成功 | 成功 | 成功 | 成功 |
+| 02 | DROP COLUMN | 正常 | 成功 | 成功 | 成功 | 成功 |
+| 03 | ALTER COLUMN TYPE | **中斷** | 成功 | 成功 | 成功 | 成功 |
+| 04 | CREATE INDEX | 正常 | 成功 | 成功* | 成功* | 成功 |
+| 05 | CREATE TABLE | **中斷** | 成功 | 成功 | 成功 | 成功 |
+| 06 | DROP TABLE | 不中斷但失效 | 成功 | 成功 | 成功 | 成功 |
+| 07 | RENAME COLUMN | **中斷** | 成功 | 成功 | 成功 | 成功 |
+| 08 | RENAME TABLE | **中斷** | 成功 | 成功 | 成功 | 成功 |
 
 \* pgl_ddl_deploy 預設的 `create_tags` 不含 `CREATE INDEX`，需在 `set_configs` 中手動加入。
 
 ### Sequence 同步（09-13）
 
-| # | 測試 | pgl_ddl_deploy（無值同步） | pgl_ddl_deploy + synchronize_sequence |
-|---|------|--------------------------|---------------------------------------|
-| 09 | Sequence 值同步 | **不同步**（Pub=8, Sub=1） | 同步（Pub=8, Sub=1008） |
-| 10 | CREATE SEQUENCE | 成功 | 成功 |
-| 11 | ALTER SEQUENCE | 成功 | 成功 |
-| 12 | DROP SEQUENCE | 成功 | 成功 |
-| 13 | nextval 衝突 | **衝突**（`duplicate key id=1`） | 不衝突（Sub INSERT 取得 id=1009） |
+| # | 測試 | pgl_ddl_deploy（無值同步） | pgl_ddl_deploy + synchronize_sequence | Physical Repl. |
+|---|------|--------------------------|---------------------------------------|----------------|
+| 09 | Sequence 值同步 | **不同步**（Pub=8, Sub=1） | 同步（Pub=8, Sub=1008） | 同步（Pub=8, Sub=36） |
+| 10 | CREATE SEQUENCE | 成功 | 成功 | 成功 |
+| 11 | ALTER SEQUENCE | 成功 | 成功 | 成功 |
+| 12 | DROP SEQUENCE | 成功 | 成功 | 成功 |
+| 13 | nextval 衝突 | **衝突**（`duplicate key id=1`） | 不衝突（Sub INSERT 取得 id=1009） | 不衝突（promote 後取得 id=37） |
 
 ### 原生 Logical Replication 的問題
 
@@ -167,6 +182,15 @@ Physical replication 天生不存在 DDL 同步問題。本實驗聚焦於 **log
 - pglogical replication worker 以 superuser 身分執行，不受 read-only 限制，可正常接收同步
 - 一般連線嘗試 INSERT/UPDATE/DELETE 會收到 `cannot execute ... in a read-only transaction` 錯誤
 - 每個 subscriber 各自持有獨立的 replication slot（`pgl_postgres_provider_sub1`、`pgl_postgres_provider_sub2`）
+
+### Physical Replication 的特性
+
+- **14/14 場景全部通過**（8 DDL + 5 Sequence + 1 Synchronous Commit）
+- DDL、DML、Sequence 全部透過 WAL byte-level 複製**天然同步**，不需要任何 extension
+- Sequence 值在 standby 端略高於 primary（如 Primary=8, Standby=36），因為 WAL 中 sequence 的 prefetch 機制，但**不會低於 primary**，failover 後不會產生衝突
+- `pg_ctl promote` 後 standby 立即可寫入，`pg_is_in_recovery()` 從 `t` 變為 `f`
+- `synchronous_commit = remote_apply` 驗證成功：primary INSERT 後**立即**在 standby 可讀，`sent_lsn = replay_lsn`（RPO = 0）
+- 注意：`synchronous_standby_names` 不能在啟動參數中設定，否則 initdb 階段會因為等待 standby 確認而 deadlock；需在 standby 連線後動態啟用（`ALTER SYSTEM SET`）
 
 ### Sequence 同步問題與解法
 
@@ -326,21 +350,29 @@ Subscriber:  products_id_seq → last_value = 1008  （8 + 1000 buffer）
 ├── docker-compose.yml                      # 原生 LR / pglogical 環境
 ├── docker-compose.pgl-ddl-deploy.yml       # pgl_ddl_deploy 環境 (1 pub + 1 sub)
 ├── docker-compose.pgl-ddl-deploy-multi.yml # pgl_ddl_deploy 環境 (1 pub + 2 read-only subs)
+├── docker-compose.physical-replication.yml # Physical Replication 環境 (1 primary + 1 standby)
 ├── init/
 │   ├── publisher-init.sql                  # pglogical publisher 初始化
 │   ├── subscriber-init.sql                 # pglogical subscriber 初始化
 │   ├── pgl-ddl-deploy-publisher-init.sql   # pgl_ddl_deploy publisher 初始化
 │   ├── pgl-ddl-deploy-subscriber-init.sql  # pgl_ddl_deploy subscriber 初始化 (單一)
 │   ├── pgl-ddl-deploy-subscriber1-init.sql # pgl_ddl_deploy subscriber-1 初始化 (多 sub)
-│   └── pgl-ddl-deploy-subscriber2-init.sql # pgl_ddl_deploy subscriber-2 初始化 (多 sub)
-├── run-tests.sh                            # 測試執行腳本
+│   ├── pgl-ddl-deploy-subscriber2-init.sql # pgl_ddl_deploy subscriber-2 初始化 (多 sub)
+│   ├── physical-primary-init.sql           # Physical Replication primary 初始化
+│   ├── physical-primary-pg-hba.sh          # Physical Replication pg_hba + replicator user
+│   └── physical-standby-setup.sh           # Physical Replication standby pg_basebackup 啟動
+├── run-tests.sh                            # 測試執行腳本（支援 5 種模式）
 ├── tests/                                  # 原生 LR 測試（裸 DDL）
 │   ├── 01~08-*.sql                         #   DDL 測試
 │   └── 09~13-*.sql                         #   Sequence 測試
 ├── tests-pglogical/                        # pglogical 測試（replicate_ddl_command）
 │   ├── 01~08-*.sql                         #   DDL 測試
 │   └── 09~13-*.sql                         #   Sequence 測試（含 synchronize_sequence）
-└── tests-pgl-ddl-deploy/                   # pgl_ddl_deploy 測試（裸 DDL，自動攔截）
-    ├── 01~08-*.sql                         #   DDL 測試
-    └── 09~13-*.sql                         #   Sequence 測試（含 synchronize_sequence）
+├── tests-pgl-ddl-deploy/                   # pgl_ddl_deploy 測試（裸 DDL，自動攔截）
+│   ├── 01~08-*.sql                         #   DDL 測試
+│   └── 09~13-*.sql                         #   Sequence 測試（含 synchronize_sequence）
+└── tests-physical/                         # Physical Replication 測試
+    ├── 01~08-*.sql                         #   DDL 測試（天然同步）
+    ├── 09~13-*.sql                         #   Sequence 測試（天然同步）
+    └── 14-synchronous-commit.sql           #   Synchronous Commit RPO=0 驗證
 ```
