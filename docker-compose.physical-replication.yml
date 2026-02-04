@@ -1,0 +1,50 @@
+services:
+  primary:
+    image: postgres:18
+    container_name: pg-primary
+    environment:
+      POSTGRES_PASSWORD: postgres
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - synchronous_standby_names='standby1'
+      - -c
+      - synchronous_commit=remote_apply
+      - -c
+      - hot_standby=on
+    ports:
+      - "5433:5432"
+    volumes:
+      - primary-data:/var/lib/postgresql/data
+      - ./init/physical-primary-init.sql:/docker-entrypoint-initdb.d/01-init.sql
+      - ./init/physical-primary-pg-hba.sh:/docker-entrypoint-initdb.d/02-pg-hba.sh
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
+  standby:
+    image: postgres:18
+    container_name: pg-standby
+    environment:
+      POSTGRES_PASSWORD: postgres
+      PGDATA: /var/lib/postgresql/data
+    user: postgres
+    ports:
+      - "5434:5432"
+    volumes:
+      - standby-data:/var/lib/postgresql/data
+      - ./init/physical-standby-setup.sh:/standby-setup.sh
+    entrypoint: ["/bin/bash", "/standby-setup.sh"]
+    depends_on:
+      primary:
+        condition: service_healthy
+
+volumes:
+  primary-data:
+  standby-data:
